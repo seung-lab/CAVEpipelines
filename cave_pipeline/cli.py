@@ -218,7 +218,7 @@ def deploy(
     help="delete all pipeline Jobs, the helm release (incl. secret) + layer-counts cache"
 )
 @click.confirmation_option(
-    prompt="undeploy: delete all pipeline Jobs, dataset configmaps + the helm release?"
+    prompt="undeploy: delete all pipeline Jobs, configmaps + the helm release?"
 )
 @pass_cfg
 def undeploy(cfg):

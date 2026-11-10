@@ -3,7 +3,7 @@
 images:
   pcg: caveconnectome/pychunkedgraph:v3.2.0   # must follow the PCG image contract;
   # checked from Docker Hub before any deploy, setup, submit or sample
-  l2cache: caveconnectome/pcgl2cache:latest
+  l2cache: caveconnectome/pcgl2cache:vNewIngest12
 
 job:
   perm_seed: 42
@@ -74,10 +74,9 @@ env:
   # TASK_SIZE: "1"
   # PROCESS_MULTIPLIER: "5"
 
-# container command for workloads without a built-in entrypoint
-# (l2cache pending — its pipeline entrypoint is not in PCGL2Cache yet)
+# another program for a workload than its own
 # commands:
-#   l2cache: ["python", "-m", "pcgl2cache.batch"]
+#   l2cache: ["python", "-m", "my_package.l2cache"]
 
 # cost + state databases as SQLAlchemy URLs; default a local SQLite file under costs/.
 # point at a server to share/persist centrally (any SQLAlchemy-supported backend)

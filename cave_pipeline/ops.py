@@ -121,16 +121,16 @@ def register_cave(cfg, secrets_dir) -> None:
 
 
 def undeploy(cfg) -> None:
-    """Tear down everything deploy/submit created: Jobs, dataset ConfigMaps, helm release,
+    """Tear down everything deploy/submit created: Jobs, graphs' ConfigMaps, helm release,
     the local layer-counts cache, and the run state. The cost db and terraform-managed infra
     (cluster, identities, Bigtable) are untouched."""
-    note("undeploy: deleting jobs, dataset configmaps + helm release")
+    note("undeploy: deleting jobs, configmaps + helm release")
     for job in kube.list_jobs(cfg.namespace):
         kube.delete_job(cfg.namespace, job.metadata.name)
         note(f"deleted job {job.metadata.name}")
-    for cm in kube.list_configmaps(cfg.namespace, "pipeline=dataset"):
+    for cm in kube.list_configmaps(cfg.namespace, manifest.GRAPH_CONFIGMAP_SELECTOR):
         kube.delete_configmap(cfg.namespace, cm.metadata.name)
-        note(f"deleted dataset configmap {cm.metadata.name}")
+        note(f"deleted configmap {cm.metadata.name}")
     res = subprocess.run(  # noqa: PLW1510 - returncode handled below
         ["helm", "uninstall", "pcg", "-n", cfg.namespace], capture_output=True, text=True
     )
@@ -236,6 +236,19 @@ def require_config_unchanged(cfg) -> None:
     )
 
 
+def require_l2cache_info(cfg) -> None:
+    """Refuse an l2cache Job before setup has saved its graphene info.
+
+    The volume is optional, so each pod would otherwise start and fail on the absent file,
+    spending its retries."""
+    volume = manifest.l2cache_info_volume(cfg)
+    if not volume:
+        return
+    saved = kube.list_configmaps(cfg.namespace, manifest.GRAPH_CONFIGMAP_SELECTOR)
+    if volume.config_map.name not in {cm.metadata.name for cm in saved}:
+        raise SystemExit("l2cache has no saved graphene info; run `pipeline setup` first")
+
+
 def submit(cfg, layer, force=False, crowd=None) -> None:
     """Create one layer's Indexed Job (completions from cg.meta) and ramp parallelism, or
     leave that to `crowd`, which the caller asks as long as the layer runs."""
@@ -249,6 +262,7 @@ def submit(cfg, layer, force=False, crowd=None) -> None:
         # without it workers silently default mip=0; check at the leaf layer a run starts
         # from — `<=` so a manual `submit 2` is still guarded when start_layer is higher
         raise SystemExit("meshing has no mesh metadata; run `pipeline mesh-meta` first")
+    require_l2cache_info(cfg)
     require_prev_complete(cfg, layer, force=force)
     existing = _read_job(cfg, layer)
     if existing:  # re-submitting replaces a job; never silently absorb another graph's
@@ -405,6 +419,7 @@ def reconcile(cfg) -> None:
 def sample(cfg, layer, count) -> None:
     """Run `count` workers on scattered chunks of the layer, to size CPU/memory: each on
     one chunk, or on a batch where it builds several at once and finds out how many."""
+    require_l2cache_info(cfg)
     existing = _read_job(cfg, layer)
     if existing:
         check_graph_owner(cfg, existing)

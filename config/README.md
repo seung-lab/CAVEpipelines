@@ -39,7 +39,7 @@ cp config/dataset-example.yml config/dataset.yml
 |---|---|
 | `workload_identity.gsa_email` | the workers' account, which [terraform](../terraform/README.md) names |
 | `workload_identity.service_account` | its name inside the cluster |
-| `secret_files` | the files under `secrets/` the workers are given, each under the name they look for. `google-secret.json` is needed: workers and commands sign in to Google with it. `cave-secret.json` is needed only to [register with CAVE](#cave_config-optional) |
+| `secret_files` | the files under `secrets/` the workers are given, each under the name they look for. `google-secret.json` is needed: workers and commands sign in to Google with it. `cave-secret.json`, a CAVE token, is needed only to [register with CAVE](#cave_config-optional) and for an [`l2cache`](../WORKLOADS.md#l2cache) |
 | `secret_name` | what they are called together in the cluster |
 
 **How large, and how many**

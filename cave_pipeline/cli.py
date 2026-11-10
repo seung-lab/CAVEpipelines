@@ -245,7 +245,7 @@ def purge(cfg):
     note("purged all run state")
 
 
-@cli.command(help="create the graph table + meta (one-shot pod with the dataset)")
+@cli.command(help="create the graph table + meta (a task Job with the dataset)")
 @click.option(
     "--exists", is_flag=True, help="skip (don't error) if the graph already exists"
 )

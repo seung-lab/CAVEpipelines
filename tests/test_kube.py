@@ -139,23 +139,143 @@ def test_secret_data_missing_file_raises(tmp_path):
         "847 144 18 4 1\n",  # a client variant that already decodes
     ],
 )
-def test_run_oneshot_returns_decoded_text(monkeypatch, log_return, no_sleep):
-    # the log must come back as text regardless of client return shape — never a
-    # str(bytes) "b'...'" repr, which silently breaks every consumer
-    def absent_delete(name, ns, **kw):
-        raise kube.ApiException(status=404, reason="Not Found")
-
-    fake = SimpleNamespace(
-        delete_namespaced_pod=absent_delete,
-        create_namespaced_pod=lambda ns, spec: None,
-        read_namespaced_pod_status=lambda name, ns: SimpleNamespace(
-            status=SimpleNamespace(phase="Succeeded")
-        ),
-        read_namespaced_pod_log=lambda name, ns, **kw: log_return,
+def test_run_task_returns_the_newest_pods_log_as_text(monkeypatch, log_return, no_sleep):
+    # the log must come back as text regardless of client return shape, never a
+    # str(bytes) "b'...'" repr, which silently breaks every consumer; and from the pod
+    # the Job reran after a preemption, not the evicted one
+    cluster = _TaskCluster(
+        "Complete", [("evicted", "preempted\n"), ("rerun", log_return)]
     )
-    monkeypatch.setattr(kube, "core", lambda: fake)
-    spec = SimpleNamespace(metadata=SimpleNamespace(name="layer-counts-xyz"))
-    assert kube.run_oneshot("ns", spec) == "847 144 18 4 1\n"
+    cluster.attach(monkeypatch)
+    assert kube.run_task("ns", _TASK) == "847 144 18 4 1\n"
+    assert cluster.deleted == [_TASK.metadata.name]  # never left behind
+
+
+@pytest.mark.parametrize(
+    "pods, told",
+    [
+        ([("only", "Traceback: setup broke\n")], "failed:\nTraceback: setup broke"),
+        ([], "ingest-layer-counts failed:$"),  # it never got a pod
+    ],
+)
+def test_run_task_raises_with_the_log_when_the_job_fails(
+    monkeypatch, no_sleep, pods, told
+):
+    cluster = _TaskCluster("Failed", pods)
+    cluster.attach(monkeypatch)
+    with pytest.raises(SystemExit, match=told):
+        kube.run_task("ns", _TASK)
+    assert cluster.deleted == [_TASK.metadata.name]
+
+
+_REFUSED = [
+    ("this", "FailedCreate", "webhook timed out"),
+    ("this", "FailedCreate", 'serviceaccount "pipeline" not found'),
+    ("this", "SuccessfulDelete", "deleted a pod"),
+    ("before", "FailedCreate", "over quota"),  # an earlier Job of the same name
+]
+
+
+@pytest.mark.parametrize(
+    "states, polls, told",
+    [
+        ("bare", kube.TASK_BARE_POLLS, 'its pod: serviceaccount "pipeline" not found$'),
+        (["pod", "gone"], 2, "was deleted before it ended"),
+    ],
+)
+def test_run_task_ends_when_its_job_gets_no_pod_any_more(
+    monkeypatch, no_sleep, states, polls, told
+):
+    cluster = _TaskCluster(states, [], _REFUSED)
+    cluster.attach(monkeypatch)
+    with pytest.raises(SystemExit, match=told):
+        kube.run_task("ns", _TASK)
+    assert cluster.polls == polls
+    assert cluster.deleted == [_TASK.metadata.name]
+
+
+@pytest.mark.parametrize("refused", [_REFUSED, _REFUSED[2:]])
+def test_run_task_waits_out_a_refusal_that_passes(monkeypatch, no_sleep, refused):
+    """And a Job that only waits for the controller, whatever an earlier one was told."""
+    some = ["bare"] * 8  # 16 s, in which the controller asks again four times
+    more = ["bare"] * 40 if refused is not _REFUSED else []
+    evicted = ["pod", *["ending"] * 20]
+    states = [*some, *evicted, *some, *more, "pod", "Complete"]
+    cluster = _TaskCluster(states, [("only", "done")], refused)
+    cluster.attach(monkeypatch)
+    assert kube.run_task("ns", _TASK) == "done"
+
+
+_TASK = SimpleNamespace(metadata=SimpleNamespace(name="ingest-layer-counts"))
+
+
+class _TaskCluster:
+    """Batch and core APIs for one task Job, its pods oldest first. Each poll finds the next
+    of `states`, the last of them from then on: the condition it ended by; `pod`, `ending`
+    or `bare` while it runs with one, with one told to end, or without; or `gone`.
+    `refused`: what was said, by Job."""
+
+    def __init__(self, states, pods, refused=()):
+        self.states = [states] if isinstance(states, str) else list(states)
+        self.refused, self.polls = refused, 0
+        self.created, self.deleted = None, []
+        self.logs = dict(pods)
+        self.pods = [
+            SimpleNamespace(metadata=SimpleNamespace(name=name, creation_timestamp=at))
+            for at, (name, _) in enumerate(pods)
+        ]
+
+    def attach(self, monkeypatch):
+        monkeypatch.setattr(kube, "batch", lambda: self)
+        monkeypatch.setattr(kube, "core", lambda: self)
+
+    def read_namespaced_job(self, name, ns):
+        if self.created is None:  # recreate_job's look for a leftover
+            raise kube.ApiException(status=404, reason="Not Found")
+        state = self.states[min(self.polls, len(self.states) - 1)]
+        self.polls += 1
+        if state == "gone":
+            raise kube.ApiException(status=404, reason="Not Found")
+        runs = state in ("pod", "ending", "bare")
+        condition = SimpleNamespace(type=state, status="True")
+        status = SimpleNamespace(
+            conditions=None if runs else [condition],
+            active=1 if state == "pod" else None,
+            terminating=1 if state == "ending" else None,
+        )
+        metadata = SimpleNamespace(name=name, uid="this")
+        return SimpleNamespace(metadata=metadata, status=status)
+
+    def list_namespaced_event(self, ns, **kw):
+        said = [
+            SimpleNamespace(
+                reason=reason,
+                message=message,
+                involved_object=SimpleNamespace(name=_TASK.metadata.name, uid=uid),
+                last_timestamp=at,
+                event_time=None,
+            )
+            for at, (uid, reason, message) in enumerate(self.refused, 1)
+        ]
+        return SimpleNamespace(items=said[::-1])
+
+    def create_namespaced_job(self, ns, spec):
+        self.created = spec
+
+    def patch_namespaced_job(self, name, ns, body):
+        pass
+
+    def delete_namespaced_job(self, name, ns, **kw):
+        self.deleted.append(name)
+
+    def list_namespaced_pod(self, ns, **kw):
+        return SimpleNamespace(items=self.pods)
+
+    def read_namespaced_pod_log(self, name, ns, **kw):
+        return self.logs[name]
+
+    def delete_collection_namespaced_pod(self, ns, **kw):
+        pass
 
 
 def test_tolerate_swallows_only_the_named_statuses():

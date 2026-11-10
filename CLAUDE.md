@@ -16,6 +16,7 @@ who run pipelines and may never open the code, so file and function names stay o
 | `cave_pipeline/contract.py`, `preflight/` | what a PCG image must follow, and the check of one, read from Docker Hub; its clauses are in `preflight/clauses.py` |
 | `cave_pipeline/packing.py`, `rates.py`, `costs.py`, `db/` | pod requests, prices, and the cost and state databases |
 | `config/` | the settings; `-c` is the path of a pipeline yaml, whose `dataset:` names the dataset yaml from its own folder |
+| `.claude/skills/pre-deploy/` | what to check before a run touches the cluster, as a skill |
 | `secrets/` | local secret files, gitignored; `secret_files:` picks which to load |
 | `terraform/` | the Autopilot cluster, the workers' service account and its key, written to `secrets/` and revoked by `terraform destroy` |
 | `helm/` | the chart of the static infra: service account, ConfigMaps, the optional spot util pod; the CLI renders its values and runs helm |

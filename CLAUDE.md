@@ -1,7 +1,32 @@
 # Agent notes
 
-What the other docs don't say. [README.md](README.md) = how to run, [ARCHITECTURE.md](ARCHITECTURE.md)
-= why, [config/README.md](config/README.md) = fields.
+What the other docs don't say. [README.md](README.md) = what it does and how to run it,
+[WORKLOADS.md](WORKLOADS.md) = each workload's steps, [cave_pipeline/README.md](cave_pipeline/README.md)
+= the commands, [config/README.md](config/README.md) = the settings, [SIZING.md](SIZING.md) = pod
+sizes and costs, [terraform/README.md](terraform/README.md) = the cluster,
+[ARCHITECTURE.md](ARCHITECTURE.md) = why. The READMEs, WORKLOADS.md and SIZING.md are for people
+who run pipelines and may never open the code, so file and function names stay out of them.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `cave_pipeline/` | the `pipeline` CLI and the core workers share: `cli.py` parses and presents, `ops.py` changes the cluster, `stages.py` holds each workload as a `Stage`, `manifest.py` builds Jobs, pods and helm values, `config.py` loads the settings |
+| `cave_pipeline/distribution/` | what PyChunkedGraph and PCGL2Cache import: the shuffle, the worker harness, the exit codes, the per-chunk lock. A public API: see [RELEASING.md](RELEASING.md) |
+| `cave_pipeline/contract.py`, `preflight/` | what a PCG image must follow, and the check of one, read from Docker Hub; its clauses are in `preflight/clauses.py` |
+| `cave_pipeline/packing.py`, `rates.py`, `costs.py`, `db/` | pod requests, prices, and the cost and state databases |
+| `config/` | the settings; `-c` is the path of a pipeline yaml, whose `dataset:` names the dataset yaml from its own folder |
+| `secrets/` | local secret files, gitignored; `secret_files:` picks which to load |
+| `terraform/` | the Autopilot cluster, the workers' service account and its key, written to `secrets/` and revoked by `terraform destroy` |
+| `helm/` | the chart of the static infra: service account, ConfigMaps, the optional spot util pod; the CLI renders its values and runs helm |
+
+## The PCG image contract
+
+An image for ingest and meshing is public on Docker Hub, holds `pychunkedgraph` under `/app`, ends
+its entrypoints through `os._exit`, has a harness whose env reads and keys line up with what the Job
+sets, and setups that take the operator's arguments and read the mounted dataset. The check reads the
+image in memory: no tag or package version is ever read. It cannot see runtime faults, a dataset's
+content, or images outside Docker Hub.
 
 ## Diagnose with the CLI, not kubectl
 

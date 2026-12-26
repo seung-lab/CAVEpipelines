@@ -2,9 +2,7 @@
 
 Design and rationale for the CAVEpipelines operator CLI. The [README](README.md) covers
 **how to run** the pipeline; this document covers **why it is built the way it is**, for
-anyone (human or AI) who needs to understand or change it. The worked example of chunk
-distribution lives in the README's [How chunks are distributed](README.md#how-chunks-are-distributed-toy-example)
-section; everything else is here.
+anyone (human or AI) who needs to understand or change it.
 
 ## What it is
 
@@ -67,12 +65,110 @@ parent chunk spans ~8× the volume of its children.
 **Why not a queue?** A materialized `permutation(N)` array or a Redis/SQS queue is exactly
 what this replaces — the indexable shuffle yields the same grid-wide scatter (which keeps the
 worker fleet off a single hot Bigtable key range) with no broker to run, scale, or recover.
-The full mechanism, with a worked toy example, is in the
-[README](README.md#how-chunks-are-distributed-toy-example).
+The full mechanism is [worked through on a toy example](#the-shuffle-worked-through) below.
 
 **Why Indexed Jobs?** Kubernetes assigns each pod a unique index, runs them on Spot capacity,
 retries each index independently (per-index backoff), and reports completion as a sticky
 terminal condition — so the operator side needs no broker and no custom completion tracking.
+
+### The shuffle, worked through
+
+A layer's `N` chunks are one **indexed job** of `ceil(N / batch_size)` **batches**: Kubernetes
+starts one worker (a short-lived pod) per batch and stamps each with a unique number
+`0 … batches−1` — its `JOB_COMPLETION_INDEX`. So 144 chunks at `batch_size 15` is 10 batches →
+**10 workers**, numbered 0–9.
+
+- **how many run at once** ramps up (`job.ramp.*`, toward `ramp.max`) but never exceeds
+  the batch count — there are only that many workers.
+- **each worker gets its own cpu/memory**, never shared (the layer's
+  [request](SIZING.md#how-does-a-layer-get-its-size)), so the cluster's peak draw is about
+  `workers-running-at-once × per-worker request`. Upper-layer chunks are heavier, so
+  `batch_size` **halves each layer above 2** (`batch_size // 2^(layer−2)`): fewer chunks per
+  worker where each is heavier.
+
+**No work-list — each worker computes its own chunks.** The job ships no coordinates. The
+`seed` fixes **one shuffled ordering of all `N` chunks** — identical on every worker,
+computed on demand, never materialized or queued — and worker `i` runs the `i`-th
+contiguous slice of it. Reading the grid shape `(X, Y, Z)` from the graph metadata:
+
+```
+# the one global shuffle of all N = X·Y·Z chunks — position p -> the p-th chunk,
+# defined for every p in [0, N), identical on every worker:
+nth_chunk(p) = unravel( permute(p, N, seed), (X, Y, Z) )
+
+# worker i runs only its own window of that one global order:
+for p in [i·batch_size, (i+1)·batch_size):
+    process( nth_chunk(p) )
+```
+
+Because the shuffle spans all `N`, consecutive positions land grid-wide — so worker `i`'s
+window, and the windows of every worker running at once, scatter across the whole volume,
+**not just within a batch**. The order depends only on the `seed`, so a retried worker
+rebuilds the *same* window and no two workers overlap — no queue, no shared cursor, no
+coordination.
+
+**How the shuffle works without an array.** A 10M-entry shuffle is normally a *materialized*
+permutation array (e.g. `numpy.random.permutation(N)`) that one process builds and feeds to
+the workers — the job a Redis/SQS queue did. We want no array, just `permute(p)` for a single
+`p`. The tool is a **format-preserving permutation**: a tiny keyed cipher that bijectively
+scrambles a number *within a fixed bit-width*, so a position maps to a pseudo-random position
+in the same range — by arithmetic alone, nothing stored.
+
+It is a **balanced Feistel network** (the structure inside block ciphers): split the value
+into two halves and, for a few rounds, fold one half into the other with a seed-keyed hash —
+
+```
+permute_pow2(v):                       # a bijection on [0, 2^b), b even, 2^b >= N
+    L, R = high_half(v), low_half(v)
+    for key in round_keys(seed):       # 4 rounds, keys derived from the seed
+        L, R = R, (L XOR hash(R, key))
+    return join(L, R)
+```
+
+Every round is reversible, so the whole map is a bijection — and running the rounds backwards
+inverts it, mapping a chunk coordinate back to the batch that owns it (for inspecting a
+specific failed chunk).
+
+That cipher permutes a **power-of-two** range `[0, 2^b)`, but a layer has exactly `N` chunks.
+So it **cycle-walks**: if a result lands `≥ N`, re-apply until it falls inside `[0, N)`.
+Because `2^b` is the *smallest* power of two `≥ N`, the range is under `4·N`, so each lookup
+retries only a few times on average (under 4). The net `permute(p, N, seed)` is a handful of
+hashes with no state — `O(1)` time and memory, scaling to billions of chunks, and a pure
+function of `(p, N, seed)`.
+
+So this yields the **same global scatter** as materializing `numpy.random.permutation(N)` and
+dealing out windows of it — every chunk in exactly one batch, spread grid-wide — but computed
+index-by-index, so each worker does `O(batch_size)` work and the cluster runs no broker at all.
+
+**Why scatter at all.** Neighbouring chunks have neighbouring Bigtable row keys, so walking
+the grid in plain order points the whole active fleet at one key range at a time — a write
+hotspot. Spreading every window across the volume keeps concurrent writes on distinct row
+ranges.
+
+Concretely, an **8×6×3 grid = 144 chunks**, `batch_size 15`, `seed 42` → **10 batches**
+(the last holds 9). Worker 0's 15 chunks span the grid:
+
+```
+(0,5,1) (0,3,1) (5,2,0) (1,0,2) (2,0,0) (1,1,1) (2,3,1) (7,3,0)
+(7,1,0) (5,0,0) (5,4,1) (6,3,2) (2,2,1) (3,2,1) (3,0,1)
+```
+
+Which worker (`w0`–`w9`) each chunk goes to, z=0 plane — neighbours land on different
+workers:
+
+```
+        x=0 x=1 x=2 x=3 x=4 x=5 x=6 x=7
+ y=0     w9  w4  w0  w4  w6  w0  w3  w6
+ y=1     w7  w1  w2  w7  w4  w5  w7  w0
+ y=2     w2  w8  w6  w5  w2  w0  w3  w4
+ y=3     w9  w6  w1  w3  w1  w7  w2  w0
+ y=4     w9  w4  w1  w5  w1  w3  w3  w4
+ y=5     w6  w4  w6  w3  w5  w2  w9  w1
+```
+
+Plain row-major order would instead hand worker 0 a solid corner
+(`(0,0,0),(0,0,1),(0,0,2),(0,1,0)…`), marching the whole fleet through neighbouring keys in
+lockstep — exactly what the shuffle exists to prevent.
 
 ## The stage DAG orchestrator
 

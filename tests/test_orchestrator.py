@@ -105,6 +105,23 @@ def test_orchestrate_parallel_partial_failure_reports_and_finishes_siblings(
     assert "l2cache" in ran  # a failing sibling never aborts the healthy one
 
 
+def test_bad_input_of_one_of_several_workloads_is_not_lost(
+    monkeypatch, cfg, stub_layer_counts
+):
+    """The driver tells by it that there is nothing to go on from."""
+    monkeypatch.setattr(
+        ops, "_phase_cfg", lambda c, w: dataclasses.replace(c, workload=w)
+    )
+    stub_layer_counts({2: 1})
+
+    def both_fail(cfg_w):
+        raise (ops.BadInput if cfg_w.workload == "meshing" else SystemExit)("boom")
+
+    monkeypatch.setattr(ops, "run_workload", both_fail)
+    with pytest.raises(ops.BadInput, match="l2cache: boom; meshing: boom$"):
+        ops._run_ready(cfg, ["l2cache", "meshing"], parallel=True)
+
+
 def test_a_batch_whose_image_was_edited_mid_run_is_checked_again(monkeypatch, cfg):
     """The yml is re-read per DAG batch, so an images.pcg edited since the driver's own check
     must not reach a Job unchecked; an unchanged image is not read twice."""

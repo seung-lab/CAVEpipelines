@@ -11,9 +11,24 @@ import os
 import sys
 import traceback
 
-from .exit_codes import FATAL, SUCCESS, TRANSIENT, FatalChunkError
+from .exit_codes import (
+    BAD_INPUT,
+    FATAL,
+    SUCCESS,
+    TRANSIENT,
+    BadInputError,
+    FatalChunkError,
+)
 
-__all__ = ["FATAL", "SUCCESS", "TRANSIENT", "FatalChunkError", "run_and_exit"]
+__all__ = [
+    "BAD_INPUT",
+    "FATAL",
+    "SUCCESS",
+    "TRANSIENT",
+    "BadInputError",
+    "FatalChunkError",
+    "run_and_exit",
+]
 
 
 def run_and_exit(main) -> None:

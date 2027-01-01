@@ -40,9 +40,39 @@ def test_run_layer_attaches_and_stops_on_dead_tasks(
     monkeypatch.setattr(ops, "_read_job", lambda c, layer: job)
     submitted = []
     monkeypatch.setattr(ops, "submit", lambda c, layer: submitted.append(True))
+    monkeypatch.setattr(ops.util, "bad_input", lambda c, job: None)
     with pytest.raises(SystemExit, match="inspect 2"):
         ops.run_layer(running_run, 2)
     assert not submitted  # a running layer is attached, never recreated
+
+
+def test_run_layer_says_what_is_wrong_with_the_input(
+    monkeypatch, running_run, make_job, no_cost_sample
+):
+    failed = [SimpleNamespace(type="FailureTarget", status="True")]
+    jobs = iter([make_job(conditions=[]), make_job(conditions=failed)])
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: next(jobs))
+    monkeypatch.setattr(ops.util, "bad_input", lambda c, job: "edge 1 to 2 is alone")
+    with pytest.raises(ops.BadInput, match="bad input: edge 1 to 2 is alone") as told:
+        ops.run_layer(running_run, 2)
+    assert "new table" in str(told.value) and "\n" not in str(told.value)
+
+
+@pytest.mark.parametrize("why", ["edge 1 to 2 is alone", None])
+def test_who_starts_a_layer_again_is_told_that_it_ended_on_bad_input(
+    monkeypatch, running_run, make_job, no_cost_sample, no_sleep, why
+):
+    """And what that passes over; one that failed otherwise starts without a word of it."""
+    ended = make_job(conditions=[SimpleNamespace(type="Failed", status="True")])
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: ended)
+    monkeypatch.setattr(ops.util, "bad_input", lambda c, job: why)
+    monkeypatch.setattr(ops.util, "read_n", lambda c, layer: 1)
+    made, said = [], []
+    monkeypatch.setattr(ops.kube, "recreate_job", lambda ns, job: made.append(job))
+    monkeypatch.setattr(ops, "note", said.append)
+    ops.submit(running_run, 2)
+    assert len(made) == 1
+    assert any("ended on bad input before" in line for line in said) == bool(why)
 
 
 def test_run_layer_replaces_a_stale_job_it_would_otherwise_attach_to(

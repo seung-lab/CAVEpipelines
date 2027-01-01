@@ -14,9 +14,11 @@ from pathlib import Path
 import pytest
 
 from cave_pipeline.distribution import (
+    BAD_INPUT,
     FATAL,
     SUCCESS,
     TRANSIENT,
+    BadInputError,
     harness,
     run_and_exit,
 )
@@ -115,6 +117,53 @@ def test_finalize_failure_is_fatal(at_once, tmp_path):
 
     # a fully-ok batch whose finalize fails must not re-open chunks
     assert _run(["ok"] * 4, tmp_path, finalize=boom)[0] == FATAL
+
+
+def _bad(first, folder):
+    """Done before each chunk: the first to come finds bad input, the others take 20 s each
+    and note that they let go of theirs."""
+
+    def found(coord):
+        try:
+            with contextlib.suppress(FileExistsError):
+                first.mkdir()
+                time.sleep(0.5)  # until others are at work
+                raise BadInputError("edge 1 to 2 is not in the file of chunk (0, 1)")
+            time.sleep(20)
+        finally:
+            (folder / f"back {coord}").touch()
+
+    return found
+
+
+def test_bad_input_ends_the_batch_at_once_and_is_told(at_once, tmp_path, monkeypatch):
+    """Whatever else is in hand lets go of its chunk, and nothing else begins."""
+    last = tmp_path / "last-word"
+    last.touch()
+    monkeypatch.setattr(harness, "LAST_WORD", str(last))
+    began, log = time.monotonic(), tmp_path / "log"
+    log.touch()
+    before = _bad(tmp_path / "first", tmp_path)
+    code, did = _run(["ok"] * 4, tmp_path, finalize=lambda c, lyr: 0, before=before)
+    assert code == BAD_INPUT == 43 and not _chunks(did)
+    assert "finish" not in [what for _, what, _ in did]
+    assert last.read_text() == "edge 1 to 2 is not in the file of chunk (0, 1)"
+    assert len(list(tmp_path.glob("back *"))) == at_once
+    assert time.monotonic() - began < 10
+
+
+def test_bad_input_outranks_what_the_batch_did_before(env, tmp_path, monkeypatch):
+    """A chunk that may pass the next time is not worth another try of the batch."""
+    monkeypatch.setattr(harness, "LAST_WORD", str(tmp_path / "none"))
+
+    def last_is_bad(coord):
+        if len(list(tmp_path.glob("seen *"))) == 3:
+            raise BadInputError("wrong")
+        (tmp_path / f"seen {coord}").touch()
+
+    outcomes = ["transient", "fatal", "ok", "transient"]
+    assert _run(outcomes, tmp_path, before=last_is_bad)[0] == BAD_INPUT
+    assert not (tmp_path / "none").exists()  # only a container has one
 
 
 def test_chunks_in_turn_are_done_by_this_process(env, tmp_path, monkeypatch):

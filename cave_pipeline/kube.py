@@ -329,6 +329,17 @@ def pods_of(namespace: str, job_name: str):
     )
 
 
+def failed_pods(namespace: str, job_uid: str):
+    """Those of one Job's pods that failed."""
+    of_job = f"batch.kubernetes.io/controller-uid={job_uid}"
+    failed = "status.phase=Failed"
+    return (
+        core()
+        .list_namespaced_pod(namespace, label_selector=of_job, field_selector=failed)
+        .items
+    )
+
+
 def pods_of_uid(namespace: str, job_uid: str, *, unfinished: bool = False):
     """Pods of one Job *generation*.
 

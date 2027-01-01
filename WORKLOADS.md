@@ -22,6 +22,7 @@ pipeline submit 3     # the next layer, and so on up to the root
 
 - Workers start few and grow in number, by `job.ramp`, so that a new table can spread over Google's machines before the full load arrives.
 - Before a large layer, find out how much a worker needs: [SIZING.md](SIZING.md).
+- Layer 2 makes sure that its input holds what the graph relies on, as it reads it. At the first thing that does not hold the ingest ends, and says what it is.
 
 ### Meshing
 Set `workload: meshing`, and add a `mesh_config` to the dataset, whose fields are in [config/README.md](config/README.md#mesh_config-meshing-only). Then, once ingest has reached the root:

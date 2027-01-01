@@ -20,7 +20,8 @@ def drive_env(monkeypatch):
     monkeypatch.setattr(
         ops.kube, "list_jobs", lambda ns, workload=None, *, graph=None: []
     )
-    monkeypatch.setattr(ops, "pause", lambda c: rec.paused.append(True))
+    paused = lambda c, resumable=True: rec.paused.append(resumable)
+    monkeypatch.setattr(ops, "pause", paused)
 
     def orchestrate(*outcomes):
         """Each call consumes one outcome: an exception instance to raise, else success."""
@@ -115,6 +116,15 @@ def test_pause_clears_pods_and_only_after_suspending(
     ]
 
 
+@pytest.mark.parametrize("resumable", [True, False])
+def test_pause_tells_how_to_go_on_where_one_can(monkeypatch, cfg, running_run, resumable):
+    _pause_calls(monkeypatch, [])
+    said = []
+    monkeypatch.setattr(ops, "note", said.append)
+    ops.pause(cfg, resumable)
+    assert ("pipeline resume" in said[-1]) == resumable
+
+
 def test_pause_keeps_terminal_pods_for_diagnosis(monkeypatch, cfg, running_run, make_job):
     """`drive` pauses on failure and then points at `pipeline inspect <layer> <index>`;
     deleting the Failed pods would destroy the evidence for the failure it just reported.
@@ -165,6 +175,18 @@ def test_drive_resumes_in_place_when_attended(monkeypatch, cfg, running_run, dri
     )  # operator fixes + resumes
     ops.drive(cfg, interactive=True)
     assert len(drive_env.calls) == 2 and state.get_run(cfg).status == state.DONE
+
+
+def test_drive_does_not_offer_to_go_on_after_bad_input(
+    monkeypatch, cfg, running_run, drive_env
+):
+    """What was built so far came of that input."""
+    drive_env.orchestrate(ops.BadInput("edge 1 to 2 is alone"))
+    asked = lambda *a, **k: pytest.fail("offered to go on")
+    monkeypatch.setattr(ops.click, "confirm", asked)
+    with pytest.raises(SystemExit, match="edge 1 to 2 is alone"):
+        ops.drive(cfg, interactive=True)
+    assert drive_env.paused == [False]  # paused, and not told how to resume
 
 
 def test_drive_marks_the_run_done_on_success(cfg, running_run, drive_env):

@@ -81,6 +81,7 @@ It needs Python 3.11, Terraform 1.6, Helm 3.13 and kubectl 1.30, or later ones, 
 | `retries` goes up | workers were started again, and went on | nothing |
 | `failed` is above 0 | a batch met a fault that trying again does not cure | [find it](cave_pipeline/README.md#how-is-a-fault-found), mend it, and submit the layer again |
 | the share turns red | more batches failed than the settings allow, so the layer stopped | the same |
+| the run ends on `bad input`, all its workers with it | the input breaks something the build relies on, and the line says what and where; the search ends at the first such thing | put the input right, and build it into a new table |
 | your terminal closed in the middle of a run | the layer in hand goes on, and no other one is started | `pipeline resume` |
 | a command ends in `FAIL` before anything starts | the image lacks something a worker needs; the command lists what | use an image that has it |
 | it ends in `UNCHECKED` | Docker Hub did not hand over the image, for instance as you asked it too often | try again later |

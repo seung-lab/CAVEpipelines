@@ -25,12 +25,62 @@ def _job(conditions=None, **status):
 def test_job_state():
     assert util.job_state(_job([_cond("Complete")])) == "complete"
     assert util.job_state(_job([_cond("Failed")])) == "failed"
+    # Kubernetes adds Failed only once the last pod is gone
+    assert util.job_state(_job([_cond("FailureTarget")])) == "failed"
+    assert util.job_state(_job([_cond("FailureTarget", "False")])) == "running"
     assert util.job_state(_job([_cond("Complete", "False")])) == "running"
     assert util.job_state(_job(None)) == "running"
     # a finished Job whose Complete write admission rejected: every completion succeeded,
     # so it must not read as running and strand every layer above it
     assert util.job_state(_job([_cond("SuccessCriteriaMet")])) == "complete"
     assert util.job_state(_job([_cond("SuccessCriteriaMet", "False")])) == "running"
+
+
+def _ended(name, code, message=None):
+    ended = SimpleNamespace(exit_code=code, message=message)
+    status = SimpleNamespace(state=SimpleNamespace(terminated=ended), last_state=None)
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name),
+        status=SimpleNamespace(container_statuses=[status]),
+    )
+
+
+_GONE = "what was wrong is gone with its pod (pod ns/b failed with exit code 43)"
+
+
+@pytest.mark.parametrize("kind", ["FailureTarget", "Failed"])
+@pytest.mark.parametrize(
+    "pods, why",
+    [
+        ([_ended("a", 1), _ended("b", 43, "edge 1 to 2")], "edge 1 to 2"),
+        ([_ended("a", 1, "Killed"), _ended("b", 43)], _GONE),
+        ([], _GONE),
+    ],
+)
+def test_that_a_layer_ended_on_bad_input_stays_with_its_job(monkeypatch, pods, why, kind):
+    """What was wrong is told as long as the pod that found it is there."""
+    asked = []
+    given = lambda namespace, uid: asked.append((namespace, uid)) or pods
+    monkeypatch.setattr(util.kube, "failed_pods", given)
+    ended = _cond(kind)
+    ended.reason = "PodFailurePolicy"
+    ended.message = "pod ns/b failed with exit code 43"
+    job = _job([ended])
+    job.metadata = SimpleNamespace(uid="u")
+    assert util.bad_input(SimpleNamespace(namespace="ns"), job) == why
+    assert asked == [("ns", "u")]
+
+
+@pytest.mark.parametrize(
+    "conditions", [None, [("Complete", None)], [("Failed", "FailedIndexes")]]
+)
+def test_a_layer_that_ended_otherwise_had_no_bad_input(monkeypatch, conditions):
+    """Whatever its pods say: a batch that fails alone exits otherwise."""
+    monkeypatch.setattr(util.kube, "failed_pods", lambda ns, uid: pytest.fail("asked"))
+    told = [SimpleNamespace(type=t, reason=r, status="True") for t, r in conditions or []]
+    job = _job(told if conditions else None)
+    job.metadata = SimpleNamespace(uid="u")
+    assert util.bad_input(SimpleNamespace(namespace="ns"), job) is None
 
 
 def test_job_state_survives_a_job_with_no_status_yet():

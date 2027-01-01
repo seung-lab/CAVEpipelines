@@ -243,8 +243,9 @@ All workloads share one generic harness. A workload supplies a `make_processor(c
 2. Builds **one `ChunkedGraph` per process that does chunks** (the meta row is read once,
    never per chunk, so it never hot-rows).
 3. Computes its batch's coords from the index via the global shuffle.
-4. Runs each chunk through `process_one`, which returns `ok | done | transient | fatal`:
-   `PCG_CHUNKS_AT_ONCE` of them side by side at first, each in a process of its own.
+4. Runs each chunk through `process_one`, which returns `ok | done | transient | fatal` or
+   raises `BadInputError`: `PCG_CHUNKS_AT_ONCE` of them side by side at first, each in a
+   process of its own.
 5. Maps the batch outcome to an **exit code** the Job's `podFailurePolicy` understands.
 
 **Why side by side.** A small chunk waits for storage more than half of its time, so one process
@@ -271,6 +272,15 @@ the memory on how dense the volume is, and nobody knows either beforehand. So th
 | all `ok`/`done` (and `finalize` ok) | `0` SUCCESS | index complete |
 | any `transient` | `1` TRANSIENT | whole batch retried (done chunks skip); counts against the per-index budget |
 | any `fatal` | `42` FATAL | `FailIndex` — that index fails immediately, no retry |
+| a chunk raised `BadInputError` | `43` BAD_INPUT | `FailJob` — the whole layer fails at once and Kubernetes ends all its pods |
+
+**Bad input.** A workload raises `BadInputError` where its input breaks what it relies on. No other
+chunk is worth doing then, so the batch ends at that one, and the layer with the batch, whether a
+driver watches it or not. The line that says what is wrong goes into the container's termination
+log, which Kubernetes keeps in the pod's status. The driver reads it there, and so do `pipeline
+submit`, as long as it adds workers, and `pipeline inspect <layer>`. That the layer ended for this
+stays with its Job, also once the pod is gone. What was built so far came of that input and would
+be passed over, so the driver does not offer to go on, and who starts the layer again is told so.
 
 `done` chunks are skipped on retry, so a re-run resumes rather than restarts. `finalize` runs
 only after a fully successful batch (e.g. ingest verifies the hierarchy once the root chunk is
@@ -296,8 +306,9 @@ Meshing, l2cache, and migrate are idempotent overwrites and need **no lock**.
 - `maxFailedIndexes = min(job.max_failed_tasks, completions)` — the dead-task tolerance that
   aborts the layer, clamped because Kubernetes rejects a value above `completions`.
 - `podFailurePolicy`: **Ignore** Spot preemption (the `DisruptionTarget` condition / SIGTERM —
-  it is not a task failure and must not burn the retry budget), **FailIndex** on exit 42;
-  everything else counts against the per-index budget. `restartPolicy: Never`.
+  it is not a task failure and must not burn the retry budget), **FailIndex** on exit 42,
+  **FailJob** on exit 43; everything else counts against the per-index budget.
+  `restartPolicy: Never`.
 - Per-pod **resources are requests only**, computed per layer (below), so peak cluster draw is
   `parallelism × per-pod request`.
 
@@ -406,6 +417,7 @@ URL at Postgres and the same code shares state across machines.
 | Spot preemption | `podFailurePolicy` ignores it; the index reschedules, no retry spent |
 | Transient error (exit 1) | index retried up to `task_retries`; the retried pod re-claims only its not-done chunks |
 | Fatal chunk (exit 42) | only that index fails (`FailIndex`); `pipeline inspect` shows the chunk + traceback |
+| Bad input (exit 43) | the layer ends at once with all its pods (`FailJob`), and the driver says what is wrong |
 | Too many dead indexes | the Job aborts once `maxFailedIndexes` is exceeded |
 | Re-submit a layer | already-done chunks skip (ingest lock markers; others idempotent) — resumes, not restarts |
 | Resize mid-layer | `pipeline apply` reconciles the running layer to the edited `pipeline.yml` in place — worker *count* (`ramp.max` → parallelism) and per-pod *resources* (in-place pod resize, no restart, no progress loss). Immutable fields (seed, batch size, image, …) are skipped by `apply`; the driver resubmits that layer on its next pass, and already-done chunks skip. `scale` still sets parallelism directly |

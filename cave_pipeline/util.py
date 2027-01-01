@@ -17,6 +17,7 @@ from . import cgcache, config, costs, kube, manifest, note
 from .config import ATOMIC_LAYER
 from .contract import STANDARD
 from .db import cost, state
+from .distribution import BAD_INPUT
 
 # Cold ChunkedGraph init fits in 30s with headroom; the warm cg-cache server pays it
 # once at boot, so every later probe returns well within this.
@@ -213,7 +214,8 @@ def job_state(job):
         # stranding a finished layer as "running" and blocking every layer above it.
         if c.type in ("Complete", "SuccessCriteriaMet") and c.status == "True":
             return "complete"
-        if c.type == "Failed" and c.status == "True":
+        # FailureTarget too: Failed follows only once the last pod is gone
+        if c.type in ("Failed", "FailureTarget") and c.status == "True":
             return "failed"
     return "running"
 
@@ -227,6 +229,23 @@ def _pod_terminated(pod):
         if term:
             return term
     return None
+
+
+def bad_input(cfg, job) -> str | None:
+    """What a worker of the layer found wrong with its input, or None where the layer did
+    not end for that. That it did stays with the Job: of its failure policy's rules the
+    one for `BAD_INPUT` alone ends it. What was wrong stands in the status of the worker's
+    pod, which the cluster forgets some time after the pod's machine is gone."""
+    for c in job.status.conditions or []:
+        if c.type in ("Failed", "FailureTarget") and c.reason == "PodFailurePolicy":
+            break
+    else:
+        return None
+    for pod in kube.failed_pods(cfg.namespace, job.metadata.uid):
+        term = _pod_terminated(pod)
+        if term and term.exit_code == BAD_INPUT and term.message:
+            return term.message
+    return f"what was wrong is gone with its pod ({c.message})"
 
 
 def pod_status(pod) -> str:

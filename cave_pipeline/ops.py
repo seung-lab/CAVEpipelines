@@ -44,6 +44,11 @@ class Paused(Exception):
     """The run was suspended (`pipeline pause`); the driver stops without failing a stage."""
 
 
+class BadInput(SystemExit):
+    """A layer ended because its input breaks what it relies on. What was built so far
+    came of that input, so no run goes on from there by itself."""
+
+
 class Undeployed(Exception):
     """The run's state was cleared (`undeploy`/`purge`) under a live driver; stop, don't fail."""
 
@@ -248,6 +253,11 @@ def submit(cfg, layer, force=False, crowd=None) -> None:
     existing = _read_job(cfg, layer)
     if existing:  # re-submitting replaces a job; never silently absorb another graph's
         check_graph_owner(cfg, existing, force)
+        if util.bad_input(cfg, existing):
+            note(
+                f"L{layer} ended on bad input before: what was built by then is passed "
+                f"over, so input that changed since belongs in a new table"
+            )
     n = util.read_n(cfg, layer)
     batch = manifest.batch_for(cfg.job, layer)
     completions = util.ceil_div(n, batch)
@@ -279,6 +289,7 @@ def submit(cfg, layer, force=False, crowd=None) -> None:
     p = parallelism
     while p < pmax:
         time.sleep(cfg.job.ramp.period)
+        _stop_on_bad_input(cfg, layer, _read_job(cfg, layer))
         p = min(p * cfg.job.ramp.factor, pmax)
         kube.set_parallelism(cfg.namespace, name, p)
         tail = f" ({full})" if p >= pmax else ""  # the step that maxes carries it inline
@@ -287,6 +298,17 @@ def submit(cfg, layer, force=False, crowd=None) -> None:
     cost.sample(cfg)
     if parallelism >= pmax:  # already maxed: no ramp line to carry the note
         note(full)
+
+
+def _stop_on_bad_input(cfg, layer, job) -> None:
+    """Who watches a layer ends with it where its input ended it, and says what is wrong."""
+    why = util.bad_input(cfg, job) if job else None
+    if why:
+        cost.sample(cfg, final=True)  # nobody looks at this layer again
+        raise BadInput(
+            f"L{layer} ({cfg.workload}) ended on bad input: {why} — put it "
+            f"right, then build it into a new table"
+        )
 
 
 def _most_workers(cfg, completions: int, stays) -> int:
@@ -571,8 +593,10 @@ def drive(cfg, interactive=False) -> None:
                 pause(cfg)  # Ctrl-C: stop the burn, don't nag to resume
                 raise
             except BaseException as exc:
-                pause(cfg)  # suspend so no Jobs burn while the operator looks
-                if not (interactive and _confirm_resume(exc)):
+                resumable = not isinstance(exc, BadInput)
+                # suspend so no Jobs burn while the operator looks
+                pause(cfg, resumable)
+                if not (resumable and interactive and _confirm_resume(exc)):
                     raise
                 _clear_suspend(cfg)  # fixed in place; converge and drive on
     finally:
@@ -580,7 +604,7 @@ def drive(cfg, interactive=False) -> None:
     state.finish_run(cfg)
 
 
-def pause(cfg) -> None:
+def pause(cfg, resumable: bool = True) -> None:
     """Suspend every non-complete Job and clear its *running* pods + mark paused.
 
     Terminal pods are kept: `drive` pauses on failure and then points the operator at
@@ -605,7 +629,8 @@ def pause(cfg) -> None:
         # the suspend alone leaves the drain to the Job controller, one delete per pod:
         # minutes of paid-for pods on a wide layer, when one collection call ends it
         kube.delete_job_pods(cfg.namespace, name, keep_terminal=True)
-    note("paused: jobs suspended, running pods cleared; `pipeline resume` to continue")
+    then = "; `pipeline resume` to continue" if resumable else ""
+    note(f"paused: jobs suspended, running pods cleared{then}")
 
 
 def _driven(run) -> bool:
@@ -642,7 +667,7 @@ def _run_ready(cfg, ready, parallel) -> None:
             run_workload(cfgs[w])
         return
     util.read_layer_counts(cfgs[ready[0]])  # warm the shared cache before threads read it
-    errors, paused, undeployed = {}, False, False
+    errors, failed, paused, undeployed = {}, SystemExit, False, False
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(ready))
     try:
         futs = {ex.submit(run_workload, cfgs[w]): w for w in ready}
@@ -659,6 +684,8 @@ def _run_ready(cfg, ready, parallel) -> None:
                 )
             except SystemExit as exc:
                 errors[futs[fut]] = str(exc)
+                if isinstance(exc, BadInput):
+                    failed = BadInput  # whatever else failed, no run goes on from that
             except Exception as exc:  # noqa: BLE001 - report every failure, not the first
                 errors[futs[fut]] = repr(exc)
     except KeyboardInterrupt:
@@ -676,7 +703,8 @@ def _run_ready(cfg, ready, parallel) -> None:
         raise Paused()
     if errors:
         detail = "; ".join(f"{w}: {m}" for w, m in sorted(errors.items()))
-        raise SystemExit(f"workload(s) failed: {detail} — fix and re-run to resume")
+        then = " — fix and re-run to resume" if failed is SystemExit else ""
+        raise failed(f"workload(s) failed: {detail}{then}")
 
 
 def run_workload(cfg_w) -> None:
@@ -832,6 +860,7 @@ def run_layer(cfg, layer, crowd=None) -> None:
             job
         )  # `pipeline status` covers live progress; stay quiet here
         if p["dead"] or p["state"] == "failed":
+            _stop_on_bad_input(cfg, layer, job)
             raise SystemExit(
                 f"L{layer} ({cfg.workload}) has dead tasks — `pipeline inspect {layer}`; "
                 f"re-run `pipeline deploy --oneshot` to resume (finished layers skip)"

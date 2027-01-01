@@ -250,6 +250,19 @@ def test_undeploy_requires_confirmation(monkeypatch, cfg):
     assert not ran  # helm uninstall never runs
 
 
+@pytest.mark.parametrize("why", ["edge 1 to 2 is alone", None])
+def test_inspect_says_that_a_layer_ended_on_bad_input(monkeypatch, cfg, make_job, why):
+    """And then nothing of batches that failed, as there is none to look at."""
+    job = make_job(succeeded=3, failed=1)
+    monkeypatch.setattr(cli.kube, "read_job", lambda ns, name: job)
+    monkeypatch.setattr(cli.util, "bad_input", lambda c, j: why)
+    told = []
+    monkeypatch.setattr(cli, "note", told.append)
+    run_cmd(cli.inspect, ["2"], cfg)
+    assert ("ended on bad input: edge 1 to 2 is alone" in told) == bool(why)
+    assert any("no permanently-failed indexes" in line for line in told) != bool(why)
+
+
 def test_delete_requires_confirmation_then_deletes_with_yes(monkeypatch, cfg):
     deleted = []
     monkeypatch.setattr(cli.kube, "delete_job", lambda ns, name: deleted.append(name))

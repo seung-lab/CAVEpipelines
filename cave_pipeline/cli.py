@@ -351,6 +351,10 @@ def inspect(cfg, layer, index):
             f"{name}: {s.succeeded or 0} ok, {s.active or 0} active, "
             f"{s.failed or 0} failed pod attempts"
         )
+        why = util.bad_input(cfg, job)
+        if why:
+            note(f"ended on bad input: {why}")
+            return
         failed_idx = getattr(s, "failed_indexes", None)
         if failed_idx:
             note(f"permanently-failed indexes: {failed_idx}")

@@ -8,7 +8,8 @@ returning an exit code for the Job's podFailurePolicy. No Redis, no yaml.
 The graph/context is workload-supplied so the harness stays graph-agnostic:
 ``context_factory(env) -> ctx`` (built once per process that does chunks),
 ``bounds_fn(ctx, layer) -> (X, Y, Z)``, ``make_processor(ctx, layer, env) ->
-process_one``; ``process_one(coord)`` returns ``"ok" | "done" | "transient" | "fatal"``.
+process_one``; ``process_one(coord)`` returns ``"ok" | "done" | "transient" | "fatal"``,
+or raises ``BadInputError``: the batch then ends at once, and the whole layer with it.
 
 A chunk waits for storage a good part of its time, so a pod can have several in hand:
 ``PCG_CHUNKS_AT_ONCE`` processes then do a chunk each, and have the pod's
@@ -22,17 +23,20 @@ import logging
 import multiprocessing
 import os
 import signal
+from collections import Counter
 from collections.abc import Callable
 from functools import partial
 from typing import NamedTuple
 
 from . import grid
 from .crew import Crew, Died
-from .exit_codes import FATAL, SUCCESS, TRANSIENT
+from .exit_codes import BAD_INPUT, FATAL, SUCCESS, TRANSIENT, BadInputError
 
 logger = logging.getLogger(__name__)
 NOTE = logging.INFO + 5  # progress level above other libs' INFO so they stay quiet
 logging.addLevelName(NOTE, "NOTE")
+# what a container writes there stands in the status of its pod, 4096 bytes at most
+LAST_WORD = "/dev/termination-log"
 
 
 class _Worker(NamedTuple):
@@ -58,7 +62,14 @@ def _coords() -> list[tuple[int, int, int]]:
 
 
 def _do(coord) -> str:
-    return _own.process_one(coord)
+    try:
+        return _own.process_one(coord)
+    except BadInputError as error:
+        logger.error(f"bad input: {error}")
+        if os.path.exists(LAST_WORD):  # in a container
+            with open(LAST_WORD, "w") as last:
+                last.write(str(error)[:1000])
+        return "bad input"
 
 
 def _finish() -> bool:
@@ -140,8 +151,13 @@ def _run_batch(batch: str, crew: Crew | None = None) -> int:
     ask, each = (crew.ask, crew.each) if crew else (lambda step: step(), map)
     coords = ask(_coords)
     logger.log(NOTE, f"{batch}: {len(coords)} chunks")
-    outcomes = list(each(_do, coords))
-    fatal, transient = outcomes.count("fatal"), outcomes.count("transient")
+    outcomes = Counter()
+    for outcome in each(_do, coords):
+        if outcome == "bad input":
+            logger.log(NOTE, f"{batch} ends: bad input")
+            return BAD_INPUT
+        outcomes[outcome] += 1
+    fatal, transient = outcomes["fatal"], outcomes["transient"]
     at_once = f", {len(crew)} at once" if crew else ""
     logger.log(
         NOTE,

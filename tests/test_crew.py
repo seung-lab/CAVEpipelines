@@ -47,7 +47,7 @@ def _slept(one) -> tuple[int, int]:
 
 def _done(crew, steps=150):
     """The processes that did `steps` steps, each of which was done once."""
-    came = crew.each(_slept, range(steps))
+    came = list(crew.each(_slept, range(steps)))
     assert sorted(one for one, _ in came) == list(range(steps))
     return {process for _, process in came}
 
@@ -113,7 +113,7 @@ def test_none_joins_before_each_has_done_a_step(made, uses, joins, steps):
     some = made(first=3)
     uses(some)
     times, began = joins(some), time.monotonic()
-    some.each(time.sleep, steps)
+    list(some.each(time.sleep, steps))
     assert 0.5 < times[0] - began < 0.9
 
 
@@ -130,7 +130,7 @@ def test_none_joins_before_each_has_done_a_step_since_the_last_did(
     uses(some)
     times = joins(some, there.touch)
     old = {process.pid for process in some._crew.values()}
-    some.each(partial(_large_once, there, old), range(60))
+    list(some.each(partial(_large_once, there, old), range(60)))
     assert times[1] - times[0] > 0.4
 
 
@@ -159,7 +159,7 @@ def test_more_steps_are_looked_at_by_themselves(made, uses):
 def test_none_joins_for_steps_that_are_all_in_hand(made, uses):
     some = made(first=3)
     uses(some)
-    some.each(time.sleep, [0.3] * 3)
+    list(some.each(time.sleep, [0.3] * 3))
     assert len(some) == 3
 
 
@@ -199,6 +199,19 @@ def test_what_a_container_uses_is_read_from_its_own_files(monkeypatch, tmp_path)
     assert crew._used() == (2.5, 650)
 
 
+def _noted(folder, one):
+    (folder / str(one)).touch()
+    time.sleep(20 if one else 0.2)
+
+
+def test_what_one_step_gives_comes_before_the_others_are_done(made, tmp_path):
+    """A caller that has enough asks no further: what is in hand ends, no other begins."""
+    some, began = made(), time.monotonic()
+    next(some.each(partial(_noted, tmp_path), range(6)))
+    some.leave()
+    assert time.monotonic() - began < 10 and len(list(tmp_path.iterdir())) <= 3
+
+
 def _deaf():
     """As a workload would that has a handler of its own for the signal."""
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -230,7 +243,7 @@ def test_who_does_not_go_by_a_signal_is_killed(made, monkeypatch):
     some = made(begin=_deaf)
     processes, began = _done(some, 20), time.monotonic()
     with pytest.raises(Died):
-        some.each(_killed_or_slow, range(2))
+        list(some.each(_killed_or_slow, range(2)))
     some.leave()
     assert all(map(_gone, processes)) and time.monotonic() - began < 2
 
@@ -256,7 +269,7 @@ def _failed(one):
 def test_a_process_that_is_gone_ends_it_at_once(made, step, caplog):
     began = time.monotonic()
     with pytest.raises(Died):
-        made().each(step, range(20))
+        list(made().each(step, range(20)))
     assert time.monotonic() - began < 2
 
 

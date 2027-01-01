@@ -10,6 +10,7 @@ from . import cgcache, gke, note
 from . import config as cfgmod
 from .contract import STANDARD, WORKLOADS
 from .costs import GP_MAX, billed_cpu, normalize_requests, parse_cpu, parse_mem
+from .distribution import BAD_INPUT, FATAL
 from .packing import fill_node
 
 MIGRATE_COMMAND = ["python", "-m", "pychunkedgraph.pipeline.migrate"]
@@ -378,7 +379,13 @@ def job_spec(
                     client.V1PodFailurePolicyRule(
                         action="FailIndex",
                         on_exit_codes=client.V1PodFailurePolicyOnExitCodesRequirement(
-                            operator="In", values=[42]
+                            operator="In", values=[FATAL]
+                        ),
+                    ),
+                    client.V1PodFailurePolicyRule(
+                        action="FailJob",  # ends every pod of the layer
+                        on_exit_codes=client.V1PodFailurePolicyOnExitCodesRequirement(
+                            operator="In", values=[BAD_INPUT]
                         ),
                     ),
                 ]

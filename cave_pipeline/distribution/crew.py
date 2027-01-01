@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from multiprocessing.connection import Connection, wait
 from typing import TypeVar
@@ -60,10 +60,12 @@ class Crew:
 
     def ask(self, step: Callable[[], Gives]) -> Gives:
         """What `step()` gives in one of them."""
-        return self._all([step])[0]
+        (gives,) = self._all([step])
+        return gives
 
-    def each(self, step: Callable[[One], Gives], given: Iterable[One]) -> list[Gives]:
-        """What `step(one)` gives for each one of `given`, in the order it comes."""
+    def each(self, step: Callable[[One], Gives], given: Iterable[One]) -> Iterator[Gives]:
+        """What `step(one)` gives for each one of `given`, as it comes. A caller that
+        stops asking has the steps in hand ended by `leave`, and the rest never begun."""
         return self._all([partial(step, one) for one in given])
 
     def leave(self) -> None:
@@ -90,8 +92,8 @@ class Crew:
         self._crew[ours] = process
         return ours
 
-    def _all(self, steps: list[Callable[[], Gives]]) -> list[Gives]:
-        left, came = deque(steps), []
+    def _all(self, steps: list[Callable[[], Gives]]) -> Iterator[Gives]:
+        left = deque(steps)
         idle, busy = [*self._crew], self._busy
         self._since, self._did = None, set()  # when that began to count, who did a step
         try:
@@ -100,17 +102,17 @@ class Crew:
                     busy.append(idle.pop())
                     busy[-1].send(left.popleft())
                 for one in wait(busy, LOOK):
-                    came.append(one.recv())
+                    gives = one.recv()
                     busy.remove(one)
                     idle.append(one)
                     self._did.add(one)
+                    yield gives
                 if not all(self._crew[one].is_alive() for one in busy):
                     raise Died  # its pipe may stay open, in what it forked
                 if len(left) > len(idle) and self._has_room():
                     idle.append(self._join())
         except (EOFError, ConnectionError) as gone:
             raise Died from gone
-        return came
 
     def _has_room(self) -> bool:
         """Whether one more would leave the pod short of full, by what they used since

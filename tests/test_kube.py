@@ -253,6 +253,23 @@ def _finalizer_doubles(monkeypatch, pods):
     return patched
 
 
+def test_failed_pods_are_those_of_one_job_that_failed(monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        kube,
+        "core",
+        lambda: SimpleNamespace(
+            list_namespaced_pod=lambda ns, **by: (
+                asked.append((ns, by)) or SimpleNamespace(items=["pod"])
+            )
+        ),
+    )
+    assert kube.failed_pods("ns", "u") == ["pod"]
+    of_job = "batch.kubernetes.io/controller-uid=u"
+    by = {"label_selector": of_job, "field_selector": "status.phase=Failed"}
+    assert asked == [("ns", by)]
+
+
 def test_delete_job_pods_releases_the_tracking_finalizer(monkeypatch):
     """Only the Job controller clears batch.kubernetes.io/job-tracking, and only while
     reconciling — a suspended Job whose nodes were scaled away strands the pod objects

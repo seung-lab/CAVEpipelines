@@ -56,12 +56,14 @@ Traceback (most recent call last):
 
 | the worker ended with | what it means |
 |---|---|
-| 42 | a fault that would come again, in the input or the code: its batch fails at once |
+| 42 | a fault that would come again: its batch fails at once |
+| 43 | its input breaks what it relies on: the whole layer ends at once, every worker of it, and `pipeline inspect <layer>` says why |
 | 1 | one that may pass: the batch is tried again, `job.task_retries` times at most |
 | nothing, as Google took the machine back | not counted at all |
 
 - `pipeline pods <layer>` says on which machines the workers are and what they wait for, and `pipeline events <layer>` what the cluster did to them.
 - Once the cause is mended, `pipeline submit <layer>` starts the layer again. Chunks that are done are passed over.
+- After bad input, put it right and build it into a new table. A layer that is started again passes over the chunks that are done, also those built of what has changed since.
 - Look at a failed batch before you pause or delete its layer: with its container the cluster forgets what it said.
 
 ### How is a run changed or stopped

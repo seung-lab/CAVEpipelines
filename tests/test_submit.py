@@ -117,6 +117,25 @@ def test_submit_sizes_job_and_ramps_to_pmax(monkeypatch, cfg, no_cost_sample, no
     assert scaled == [8, 11]  # doubles, then caps at the task count
 
 
+def test_a_layer_that_ends_on_bad_input_gets_no_more_workers(
+    monkeypatch, cfg, make_job, no_sleep
+):
+    """Who submitted it is told why, and what its workers cost is recorded to their end."""
+    cfg.job.ramp = cli.config.Ramp(start=4, factor=2, period=60, max=256)
+    going, ended = make_job(), make_job()
+    jobs, scaled, finals = iter([None, going, ended]), [], []
+    monkeypatch.setattr(ops.cost, "sample", lambda c, final=False: finals.append(final))
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: next(jobs))
+    monkeypatch.setattr(ops.util, "read_n", lambda c, layer: 100_000)
+    why = {id(going): None, id(ended): "edge 1 to 2 is alone"}
+    monkeypatch.setattr(ops.util, "bad_input", lambda c, job: why[id(job)])
+    monkeypatch.setattr(cli.kube, "recreate_job", lambda ns, s: None)
+    monkeypatch.setattr(cli.kube, "set_parallelism", lambda ns, n, p: scaled.append(p))
+    with pytest.raises(ops.BadInput, match="L2 .*bad input: edge 1 to 2 is alone"):
+        ops.submit(cfg, 2)
+    assert (scaled, finals) == ([8], [False, True])
+
+
 @pytest.mark.parametrize("stays, most", [(False, 6), (True, 11)])
 def test_a_layer_whose_most_workers_are_not_said_goes_by_bigtable_s_nodes(
     monkeypatch, cfg, no_cost_sample, no_sleep, stays, most

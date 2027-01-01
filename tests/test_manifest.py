@@ -273,6 +273,13 @@ def test_pod_failure_policy_spot_vs_fatal(cfg):
     assert fail["onExitCodes"]["values"] == [42]
 
 
+def test_bad_input_fails_the_whole_job(cfg):
+    """And nothing else does: a fatal chunk leaves the others to their own."""
+    rules = _job(cfg)["spec"]["podFailurePolicy"]["rules"]
+    (whole,) = (r for r in rules if r["action"] == "FailJob")
+    assert whole["onExitCodes"] == {"operator": "In", "values": [43]}
+
+
 def test_worker_env_targets_the_right_chunk(cfg, container_env):
     env = container_env(_job(cfg))
     assert env["PCG_GRAPH_ID"] == "g"

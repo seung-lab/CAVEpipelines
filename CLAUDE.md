@@ -59,7 +59,16 @@ L2 holds most of the chunks and most of the wall clock; upper layers self-limit 
 (`completions` caps parallelism below `ramp_max` once tasks run out). Size `max ≈ headroom /
 cpu(L2)` — sizing it so the *widest upper layer* fits leaves L2 running at a fraction of quota
 for the longest stretch of the run. Cost is per pod-second, so N× pods = N× sooner at the same
-spend.
+spend, until the backend is the limit.
+
+**Ingest meets that limit first.** A pod of 1 vCPU writes 20,000 to 30,000 rows a second, worked
+out from single chunks, and a Bigtable node took at least 100,000 in one ingest, maybe twice that. So
+without `ramp.max` it goes by the nodes, `bigtable.feeds`: past `A_NODE` pods for each, N× pods cost
+N× and end no sooner. Check it with `pipeline top 2`.
+
+Ingest's `ramp`, sizes, `batch_size` and `batch_divisor` are `config.INGEST`. What the yml says, in
+`job` or under `job.workloads.ingest`, counts before them key by key: a file with sizes in `job`
+runs its ingest by those.
 
 ```shell
 gcloud compute regions describe <region> --project <proj> --format=json \
@@ -69,20 +78,31 @@ gcloud compute regions describe <region> --project <proj> --format=json \
 **Only widen a cpu-saturated layer** — check `pipeline top <layer>` first. A layer sitting well
 under its request is backend-bound, and widening it only adds retries.
 
-`pipeline apply` re-scales a running Job (`ramp.max` + resources are excluded from immutable-drift).
+**`ramp.adapt` does both for a driven run**, not for `pipeline submit`, and is on for ingest:
+`crowd.py` decides and `ops._resize` asks it at each poll. The driver notes each change, `L2 (ingest)
+workers 2000 -> 1500`.
+A layer that never leaves its most is fed, has every batch running, or has no metrics: `pipeline
+top` tells which.
+
+`pipeline apply` re-scales a running Job (`ramp.max` + resources are excluded from immutable-drift);
+while a run adapts its number, only down to a lower `max`.
 
 ## Processes come from `PCG_N_PROCESSES`, never `mp.cpu_count()`
 
 `mp.cpu_count()` is `os.cpu_count()` — "CPUs in the **system**", no cgroup awareness, so in a
 container it returns the *node's* cores and a small pod forks itself into CFS throttling.
-`layer_processes(job, layer)` = `job.processes_per_vcpu` (default **2**) × the pod's *billed* cpu;
-`harness.py` reads it as `n_processes`; `parallel: false` → 1.
+`layer_processes(job, layer)` = the pod's *billed* cpu × `job.processes_per_vcpu` (default **2**),
+or one for each chunk it has in hand at first (`chunks_at_once`) where that is more. `harness.py`
+reads it and divides it among those chunks; `parallel: false` → 1. Processes that join later
+(`crew.py`) come on top, with the same share each.
 
-The 2× is deliberate — a builder blocks on Bigtable at ~6% of a core, so one worker per vCPU
-leaves the pod waiting on the network. **It is paid in memory:** the pod's request is split that
-many ways, and Autopilot's 6.5 GiB/vCPU ceiling caps a worker at ~3.25 GiB. A layer that OOMs is
-fixed by lowering `processes_per_vcpu`, not by raising memory — raising memory past the ceiling
-raises cpu, which adds *more* workers.
+The 2× is deliberate — a builder waits on Bigtable for about a third of its time, so one worker per
+vCPU idles the pod; a small chunk waits longer still. **It is paid in memory:** the pod's request is
+split that many ways, and Autopilot's 6.5 GiB/vCPU ceiling caps a worker at ~3.25 GiB. A layer that
+OOMs under that ceiling gets more memory, as ingest's 2 GiB/vCPU from L7 up leaves room for. At
+the ceiling it is fixed by lowering `processes_per_vcpu`: more memory would raise cpu, which adds
+*more* workers. Where chunks are built side by side, a batch that failed is retried one chunk after
+another, so an OOM there costs a try.
 
 Env is immutable on a running Job, so this is **not** an `apply` field: it registers as immutable
 drift and reaches pods only on a resubmit. `apply` moves cpu/memory alone.
@@ -90,7 +110,12 @@ drift and reaches pods only on a resubmit. `apply` moves cpu/memory alone.
 Explicit passing is correct: `sched_getaffinity`/`os.process_cpu_count()` give the affinity mask,
 not the CFS quota Autopilot uses; `/sys/fs/cgroup/cpu.max` is cgroup-version-specific.
 
-- **L2 proves nothing about a parent layer** — atomic ingest uses no pool.
+- **How many chunks a pod came to** is in its last line: `layer 2 batch 17 done: 250 ok, 0
+  transient, 0 fatal, 5 at once`.
+- **L2 proves nothing about a parent layer** — atomic ingest never shares a chunk.
+- **The harness is the image's, the env the operator's.** An image from before
+  `PCG_CHUNKS_AT_ONCE` builds one chunk after another; an operator from before refuses a newer
+  image (C7), so update both.
 - **A `multiprocessing.pool` traceback is a wrapper.** A worker exception is pickled with its
   traceback; when that holds an unpicklable handle the real exception is *replaced* by
   `MaybeEncodingError`, and the innermost line names the wrong culprit.
@@ -146,31 +171,40 @@ import them; `kube`, `costs` and `manifest` spell no `cloud.google.com` literal 
 - The running driver holds the `cfg` loaded at `deploy`; editing the yml mid-run does not reach
   later layers. Only `apply` (or a restart) re-reads it.
 
-## Cost: cpu dominates, memory is nearly free
+## Cost: read the rates, measure the usage
 
-Per-vCPU rates are orders of magnitude above per-GiB ones, so a memory over-request looks alarming
-on a graph and costs little, while cpu carries most of the bill. The
+While a vCPU costs several times a GiB in the row a run is priced by, a memory over-request looks
+alarming on a graph and costs little. The
 [ratio floor is 1 GiB/vCPU](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/autopilot-resource-requests),
 so requesting under that bills as 1 GiB/vCPU anyway — trimming memory below the floor saves nothing.
 
 Rates live in [rates.csv](cave_pipeline/rates.csv) per (region, compute class) and are refreshed by
-a workflow; read them there, never from a number written into a doc. Measure usage, don't estimate:
+a workflow; read them there. Google changes prices, discounts and quotas, so no doc states one as a
+fact: it links the page that has today's. Measure usage, don't estimate:
 `kubectl get --raw "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods"`, and take real spend from
 `pipeline costs <layer>` rather than a burn-rate guess.
 
 ## Tasks ≠ chunks
 
-`completions = ceil(chunks / batch_size)`, and `batch_size` halves each layer above 2. Label the
-unit — 250 tasks/min at `batch_size 16` is 4,000 chunks/min.
+`completions = ceil(chunks / batch_size)`, and `batch_divisor` (default 2) divides `batch_size`
+once more with each layer above 2. Label the unit — 250 tasks/min at `batch_size 16` is 4,000
+chunks/min.
 
 **Size `batch_size` by task *duration*, not by task count.** An index completes only if one pod
 clears every chunk in the batch in a single run, so a task longer than the interval between Spot
 preemptions rarely finishes — the layer burns pods and reports near-zero completions while every
 other metric looks busy. Budget `batch × per-chunk time` and keep it well inside that interval.
 
-The trap is that one number sets every layer, and per-chunk time is not constant: L2 chunks take
-seconds, parent chunks take minutes (they read the L2 mid-planes + boundary shell). `batch_size 16`
-is harmless at L2 and hands L3 a batch of 8 — half an hour per task. Start at **8**.
+The trap is that one number sets every layer, and per-chunk time is not constant. For ingest,
+worked out from single chunks of one dataset:
+
+| layer | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|
+| vCPU | 1 | 1 | 1 | 1 | 1 | 8 | 8 | 8 | 8 |
+| s a chunk | 1.3 | 5 | 6 | 20 | 65 | 50 | 195 | 230 | 360 |
+
+With `batch_size 250`, `batch_divisor 3` and 3 chunks at once up to L6, as the example has them, a
+task takes two to three minutes there, where the table keeps up, and above as long as its one chunk.
 
 Measure per-chunk time before trusting the arithmetic:
 

@@ -1,49 +1,51 @@
 # frequently-edited blocks first: images, job sizing (incl. ramp); identity/infra below
 
 images:
-  pcg: caveconnectome/pychunkedgraph:v3.2.0.dev6   # must follow the PCG image contract;
+  pcg: caveconnectome/pychunkedgraph:v3.2.0   # must follow the PCG image contract;
   # checked from Docker Hub before any deploy, setup, submit or sample
   l2cache: caveconnectome/pcgl2cache:latest
 
 job:
   perm_seed: 42
-  batch_size: 1000
-  parallel: true  # parent-chunk builds fan out over the pod's cpu; false = sequential (debug)
+  parallel: true  # a worker has several processes; false = one (debug)
   compute_class: ""
   task_retries: 3  # per-task retry budget before the task is dead
   max_failed_tasks: 50  # dead tasks tolerated before the layer aborts
-  ramp:
-    start: 4
-    factor: 2
-    period: 60
-    max: 1024
 
-  # per-pod requests (required): value(L) = min(base * factor^(L-2) + add, max); max 0 = uncapped
-  resources:
-    cpu:
-      base: 1      # vCPU at layer 2
-      factor: 2
-      max: 28
-    memory:
-      base: 2      # GiB at layer 2
-      factor: 2
-      add: 0       # optional headroom added every layer
-      max: 33
-    # overrides:   # exact per-layer values when a layer breaks the curve
-    #   9:
-    #     cpu: 30
-    #     memory: 110
+  # An ingest finds out by itself how large its workers are, how many run, and how many
+  # chunks each has in hand. What is set for it, here or in a block of its own below,
+  # counts before that. The other workloads need their sizes:
+  workloads:  # any of job's keys, for one workload alone
+    meshing: &sized
+      batch_size: 1000  # chunks per task at layer 2
+      batch_divisor: 2  # divides it once more with every layer above 2
+      ramp:
+        start: 4
+        factor: 2
+        period: 60
+        max: 1024
 
-  # optional per-workload deep-overrides of job (e.g. meshing sized independently)
-  # workloads:
-  #   meshing:
-  #     batch_size: 250
-  #     resources:
-  #       memory:
-  #         base: 2
-  #         factor: 2
-  #         add: 1
-  #         max: 110
+      # per-pod requests (required): value(L) = min(base * factor^(L-2) + add, max); max 0 = uncapped
+      resources:
+        cpu:
+          base: 1      # vCPU at layer 2
+          factor: 2
+          max: 28
+        memory:
+          base: 2      # GiB at layer 2
+          factor: 2
+          add: 0       # optional headroom added every layer
+          max: 33
+        # overrides:   # exact per-layer values when a layer breaks the curve
+        #   9:
+        #     cpu: 30
+        #     memory: 110
+    l2cache: *sized  # the same, until one has sizes of its own
+    migrate_cleanup: *sized
+    migrate: *sized
+    # ingest:
+    #   ramp:
+    #     max: 500     # never more workers than this
 
 graph_id: my_graph
 dataset: dataset.yml  # dataset yaml, relative to this file (subdirs ok, e.g. my_project/dataset.yml)

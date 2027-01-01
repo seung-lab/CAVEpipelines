@@ -21,8 +21,9 @@ BUILTIN_COMPUTE_CLASSES = gke.BUILTIN_COMPUTE_CLASSES
 SPOT_TOLERATION = gke.SPOT_TOLERATION
 UTIL_REQUESTS = {"cpu": "250m", "memory": "1Gi"}  # cheapest that still imports PCG
 # Autopilot caps Spot pods at 25s and defaults to it. A worker cannot finish a chunk in
-# any grace period, so the wait only slows every teardown and preemption; the chunk's
-# lock expires on its own and a retry redoes it.
+# any grace period, so the wait only slows every teardown and preemption. It lets go of
+# its chunks' locks, which takes less than this; a lock that stays runs out, and a retry
+# redoes the chunk.
 GRACE_SECONDS = 5
 
 
@@ -36,33 +37,35 @@ def _curve_value(curve, layer: int) -> float:
     return min(val, curve.max) if curve.max else val
 
 
+def _said(res, layer: int, name: str) -> float | None:
+    """What `res` has a layer ask for, its `cpu` or its `memory`; None where it does not
+    say: per-layer override > curve."""
+    exact = getattr(res.overrides.get(layer), name, None) if res else None
+    if exact is not None:
+        return float(exact)  # yaml can hand back a string
+    curve = getattr(res, name) if res else None
+    return _curve_value(curve, layer) if curve else None
+
+
 def requests_for(job, layer: int) -> tuple:
-    """(vCPU, GiB) for a layer: per-layer override > resources curve > default base."""
-    res = job.resources
-    over = (res.overrides.get(layer) if res else None) or cfgmod.Override()
-    if over.cpu is not None:
-        cpu = float(over.cpu)  # yaml can hand back a string
-    elif res and res.cpu:
-        cpu = _curve_value(res.cpu, layer)
-    else:
+    """(vCPU, GiB) for a layer: what `resources` says > what is measured."""
+
+    def asked(name: str) -> float:
+        for res in (job.resources, job.measured):
+            value = _said(res, layer, name)
+            if value is not None:
+                return value
         raise SystemExit(
-            "job.resources.cpu is required — a base/factor curve or a per-layer override"
+            f"job.resources.{name} is required — a base/factor curve or a per-layer override"
         )
-    if over.memory is not None:
-        mem = float(over.memory)
-    elif res and res.memory:
-        mem = _curve_value(res.memory, layer)
-    else:
-        raise SystemExit(
-            "job.resources.memory is required — a base/factor curve or a per-layer override"
-        )
-    return cpu, mem
+
+    return asked("cpu"), asked("memory")
 
 
 def batch_for(job, layer: int) -> int:
-    """Chunks per task: halves every layer above 2 — a parent chunk covers ~8x
-    the volume of its children, so a flat batch would balloon upper-layer tasks."""
-    return max(1, job.batch_size // 2 ** (layer - 2))
+    """Chunks per task: `batch_divisor` divides `batch_size` once more with every layer
+    above 2 — a chunk there is heavier, so a flat batch would balloon upper-layer tasks."""
+    return max(1, job.batch_size // job.batch_divisor ** (layer - 2))
 
 
 def _normalized(job, layer: int) -> tuple:
@@ -70,9 +73,9 @@ def _normalized(job, layer: int) -> tuple:
     requests and the process count both read, so they cannot disagree."""
     cpu, mem = requests_for(job, layer)
     res = job.resources
-    # never over an override: that layer's numbers were named exactly, and growing them
-    # would silently overrule the one instruction more specific than the curve
-    if (res is None or res.pack) and not (res and layer in res.overrides):
+    # a curve's value alone. What an override names exactly, or was measured, is more
+    # specific than a curve, and growing it would silently overrule it
+    if res and res.cpu and res.pack and layer not in res.overrides:
         # only the default class has a ceiling; filling past it would just be clamped back
         cpu, mem = fill_node(cpu, mem, max_cpu=0.0 if job.compute_class else GP_MAX[0])
     return normalize_requests(cpu, mem, job.compute_class)
@@ -95,23 +98,51 @@ def normalized_requests(job, layer: int) -> tuple:
     return cpu, mem
 
 
+# what a worker's processes are counted and divided by
+PROCESS_FIELDS = ("processes_per_vcpu", "chunks_per_vcpu")
+# An ingest's worker has so many chunks in hand at first for each vCPU, and for as much
+# memory as is measured for one; later twice as many at the most, if it has room for them.
+SIDE_BY_SIDE = 3
+
+
 def layer_processes(job, layer: int) -> int:
-    """Worker processes for the layer: `processes_per_vcpu` x the vCPUs the pod owns.
+    """Worker processes for the layer: `processes_per_vcpu` x the vCPUs the pod owns, and
+    one at least for each chunk it has in hand.
 
     PCG's builder pools must size themselves from this: `mp.cpu_count()` is `os.cpu_count()`,
     i.e. the system's cores with no cgroup awareness, so it oversubscribes a small pod into
     CFS throttling. Counted off the *billed* cpu, which Autopilot rounds up to CPU_STEP: a
     1.9-vCPU ask is charged (and scheduled) as 2, so flooring the raw ask would idle a core.
 
-    Oversubscribed by default because a parent-chunk worker spends its time blocked on
-    Bigtable, not on the CPU — measured at ~6% of a core each — so one process per vCPU
-    leaves the pod idle waiting on the network. The cost is memory: the pod's request is
-    split this many ways, and the Autopilot ceiling of 6.5 GiB/vCPU makes that a hard
-    cap per worker, so a layer that OOMs is tuned here rather than by raising memory."""
+    Oversubscribed by default because a parent-chunk worker waits on Bigtable a good part
+    of its time, so one process per vCPU leaves the pod idle meanwhile. The cost is
+    memory: the pod's request is split this many ways, and the Autopilot ceiling of
+    6.5 GiB/vCPU makes that a hard cap per worker, so a layer that OOMs is tuned here
+    rather than by raising memory."""
     if not job.parallel:
         return 1
     cpu, _, _ = _normalized(job, layer)  # layer_requests logs the warnings
-    return max(1, int(billed_cpu(cpu)) * max(1, job.processes_per_vcpu))
+    shared = int(billed_cpu(cpu)) * max(1, job.processes_per_vcpu)
+    return max(chunks_at_once(job, layer)[0], shared)
+
+
+def chunks_at_once(job, layer: int) -> tuple[int, int]:
+    """How many chunks a worker of the layer builds side by side, each by a process of its
+    own, as far as a batch has chunks: at first, and at the most. 1, 1: one after another,
+    each by all of its processes."""
+    if not job.parallel or (job.measured and layer >= cfgmod.LARGE):
+        return 1, 1
+    cpu, mem, _ = _normalized(job, layer)
+    if job.chunks_per_vcpu:
+        first = most = job.chunks_per_vcpu * max(1, int(billed_cpu(cpu)))
+    elif job.measured:
+        room = min(cpu, mem / _said(job.measured, layer, "memory"))
+        first = max(1, int(round(SIDE_BY_SIDE * room, 6)))
+        most = 2 * first
+    else:
+        return 1, 1
+    batch = batch_for(job, layer)
+    return min(first, batch), min(most, batch)
 
 
 def job_requests(job) -> tuple:
@@ -191,6 +222,23 @@ def extra_env(cfg):
     ]
 
 
+def _failed_before():
+    """How often the pod's batch failed before, which Kubernetes counts for a Job that
+    has a retry budget per index, and notes on each of its pods."""
+    path = "metadata.annotations['batch.kubernetes.io/job-index-failure-count']"
+    source = client.V1EnvVarSource(
+        field_ref=client.V1ObjectFieldSelector(field_path=path)
+    )
+    return client.V1EnvVar(name=STANDARD.worker_env.failed_before, value_from=source)
+
+
+def _asked(name: str, resource: str, unit: str):
+    """What the pod asks for of a resource, as the cluster has it in the end."""
+    field = client.V1ResourceFieldSelector(resource=f"requests.{resource}", divisor=unit)
+    source = client.V1EnvVarSource(resource_field_ref=field)
+    return client.V1EnvVar(name=name, value_from=source)
+
+
 def _l2cache_env(cfg):
     """The l2cache worker's config from ``l2cache_config`` (graphene cv + cache table);
     the snapshot timestamp is read worker-side off the cache table (recorded at setup,
@@ -243,6 +291,7 @@ def job_spec(
         node_selector["topology.kubernetes.io/zone"] = cfg.zone
 
     requests = layer_requests(cfg.job, layer)
+    at_once, at_most = chunks_at_once(cfg.job, layer)
     names = STANDARD.worker_env
     container = client.V1Container(
         name=cfg.workload.replace("_", "-"),
@@ -258,8 +307,12 @@ def job_spec(
                 # the builder's pool size: the pod's own cpu. Left to itself the pool uses
                 # mp.cpu_count() (= os.cpu_count(), the *node*) and oversubscribes the pod.
                 (names.n_processes, str(layer_processes(cfg.job, layer))),
+                (names.chunks_at_once, str(at_once)),
+                (names.chunks_at_most, str(at_most)),
             )
         ]
+        + [_asked(names.cpu, "cpu", "1m"), _asked(names.memory, "memory", "1")]
+        + [_failed_before()]
         + _l2cache_env(cfg)
         + extra_env(cfg),
         env_from=_env_from(),
@@ -299,9 +352,9 @@ def job_spec(
                 # the gate itself: PCG_N_PROCESSES is 1 both when parallelism is off and
                 # when the layer simply owns one core, so the env cannot stand in for it
                 "parallel": str(cfg.job.parallel),
-                # the factor, not the product: PCG_N_PROCESSES also moves when a cpu-curve
+                # the factors, not the product: PCG_N_PROCESSES also moves when a cpu-curve
                 # edit does, and that is an `apply` field, not immutable drift
-                "processes_per_vcpu": str(cfg.job.processes_per_vcpu),
+                **{key: str(getattr(cfg.job, key)) for key in PROCESS_FIELDS},
                 "run-id": run_id,
             },
         ),
@@ -369,12 +422,11 @@ def immutable_drift(cfg, layer: int, job) -> list:
         # the gate and the factor, never PCG_N_PROCESSES: the product also tracks
         # job.resources, which `apply` edits live and must not read as drift
         ("parallel", annotations.get("parallel"), str(cfg.job.parallel)),
-        # absent means the Job predates this annotation, not that it disagrees: reading
+        # absent means the Job predates the annotation, not that it disagrees: reading
         # that as drift strands every already-running layer on the next upgrade
-        (
-            "processes_per_vcpu",
-            annotations.get("processes_per_vcpu", str(cfg.job.processes_per_vcpu)),
-            str(cfg.job.processes_per_vcpu),
+        *(
+            (key, annotations.get(key, getattr(cfg.job, key)), getattr(cfg.job, key))
+            for key in PROCESS_FIELDS
         ),
         (
             "compute_class",

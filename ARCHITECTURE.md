@@ -59,8 +59,8 @@ chunks*.
 That shuffle is a **format-preserving (Feistel) permutation**: a keyed bijection over `[0, N)`
 computed point-by-point, with no materialized array, scaling to billions of chunks. It is
 deterministic (a retried index rebuilds the identical batch) and invertible (a chunk coord
-maps back to its batch for inspection). `batch_size` halves each layer above 2, because a
-parent chunk spans ~8× the volume of its children.
+maps back to its batch for inspection). `batch_divisor` (2 unless set) divides `batch_size`
+once more with each layer above 2, because a parent chunk spans ~8× the volume of its children.
 
 **Why not a queue?** A materialized `permutation(N)` array or a Redis/SQS queue is exactly
 what this replaces — the indexable shuffle yields the same grid-wide scatter (which keeps the
@@ -83,8 +83,8 @@ starts one worker (a short-lived pod) per batch and stamps each with a unique nu
 - **each worker gets its own cpu/memory**, never shared (the layer's
   [request](SIZING.md#how-does-a-layer-get-its-size)), so the cluster's peak draw is about
   `workers-running-at-once × per-worker request`. Upper-layer chunks are heavier, so
-  `batch_size` **halves each layer above 2** (`batch_size // 2^(layer−2)`): fewer chunks per
-  worker where each is heavier.
+  `batch_size` **shrinks with each layer above 2** (`batch_size // batch_divisor^(layer−2)`):
+  fewer chunks per worker where each is heavier.
 
 **No work-list — each worker computes its own chunks.** The job ships no coordinates. The
 `seed` fixes **one shuffled ordering of all `N` chunks** — identical on every worker,
@@ -237,12 +237,34 @@ All workloads share one generic harness. A workload supplies a `make_processor(c
 → process_one(coord)` and an optional `finalize(cg, layer)`; the harness does the rest:
 
 1. Reads the env contract (`PCG_GRAPH_ID`, `PCG_LAYER`, `PCG_PERM_SEED`, `PCG_BATCH_SIZE`,
-   `PCG_N_PROCESSES`) plus the Kubernetes-injected `JOB_COMPLETION_INDEX`.
-2. Builds **one `ChunkedGraph` per pod** (the meta row is read once, never per chunk, so it
-   never hot-rows).
+   `PCG_N_PROCESSES`, `PCG_CHUNKS_AT_ONCE`, `PCG_CHUNKS_AT_MOST`, `PCG_CPU`, `PCG_MEMORY`,
+   `PCG_FAILED_BEFORE`) plus the
+   Kubernetes-injected `JOB_COMPLETION_INDEX`.
+2. Builds **one `ChunkedGraph` per process that does chunks** (the meta row is read once,
+   never per chunk, so it never hot-rows).
 3. Computes its batch's coords from the index via the global shuffle.
-4. Runs each chunk through `process_one`, which returns `ok | done | transient | fatal`.
+4. Runs each chunk through `process_one`, which returns `ok | done | transient | fatal`:
+   `PCG_CHUNKS_AT_ONCE` of them side by side at first, each in a process of its own.
 5. Maps the batch outcome to an **exit code** the Job's `podFailurePolicy` understands.
+
+**Why side by side.** A small chunk waits for storage more than half of its time, so one process
+leaves most of a vCPU idle. At `PCG_CHUNKS_AT_MOST` 1 the pod's one process does all chunks and
+may share each among `PCG_N_PROCESSES`. Else a [crew](cave_pipeline/distribution/crew.py) of
+processes does them: forked by one that opens no storage client, as none outlives a fork.
+
+**How many.** What keeps a vCPU at work depends on how fast the table answers, and what fits into
+the memory on how dense the volume is, and nobody knows either beforehand. So the pod finds out:
+
+- It begins with what fitted on two volumes, `manifest.chunks_at_once`. Each time every one of its
+  processes has done a chunk, it reads from its own cgroup the processor time they used since the
+  last one joined, and the most memory there ever was for each. One more joins while both stay
+  under 90 % of what the pod asked for, which the downward API tells it. It asks for no limit, so
+  nothing in the cgroup would.
+- None leaves before the batch is done. Where the cgroup tells nothing, as in version 1, their
+  number stays.
+- Kubernetes counts how often an index failed (`PCG_FAILED_BEFORE`): such a batch is done one chunk
+  after another, so what was too much for the memory side by side has all of it then.
+- `job.chunks_per_vcpu` fixes the number.
 
 | Outcome | Exit | Job behaviour |
 |---|---|---|
@@ -258,9 +280,11 @@ built; it is safe to re-run because no chunk re-opens).
 claimed under a per-chunk Bigtable lock: `acquire` (skip if already `done`, defer to
 `transient` if held live by another worker), a renew-heartbeat thread that keeps the claim
 fresh while the chunk runs, then `mark_done` only if the claim is still held. A *dead* worker's
-heartbeat stops and its claim expires, after which retry is safe; the lock TTL scales per layer
-(cheap layers expire fast). Meshing, l2cache, and migrate are idempotent overwrites and need
-**no lock**.
+heartbeat stops and its claim expires, after which retry is safe; a claim lasts as long as any
+lock of the graph, whatever the layer. One that is told to end, by SIGTERM before Kubernetes takes
+its pod away, gives its claims back on the way out: the harness turns the signal into an exception
+in each of its own processes. One that a workload forks dies of the signal at once, as any does.
+Meshing, l2cache, and migrate are idempotent overwrites and need **no lock**.
 
 ## The Kubernetes Job model
 
@@ -286,16 +310,46 @@ complete in waves — at the cost of more pod starts; the work itself is unaffec
 
 **Resource curves.** Upper layers do heavier per-chunk work, so requests are declared as a
 curve: per dimension, `value(L) = min(base · factor^(L−2) + add, max)`, with per-layer
-`overrides`; the curve is required — there is no flat fallback. Each layer is then **snapped to the
+`overrides`. An ingest has sizes measured for it, `config.INGEST`, which hold where the yml says
+nothing; for any other workload the curve is required — there is no flat fallback. Each layer is then **snapped to the
 cheapest valid Autopilot point** (≥ the 1 GiB/vCPU floor, within the 6.5 GiB/vCPU ratio
 ceiling, on the 0.25-vCPU grid) and **clamped to the general-purpose ceiling** (30 vCPU /
 110 GiB) with a warning rather than silently billed on a pricier class. Declaring requests explicitly keeps
 the recorded cost honest, since Autopilot would otherwise round up and bill the result.
 
-**Spot + ramp.** Every Job runs on Spot (60–91% off) with the matching toleration; an optional
+**Spot + ramp.** Every Job runs on Spot with the matching toleration; an optional
 `compute_class` or `zone` adds node selectors. Parallelism **ramps** geometrically
 (`job.ramp.*`) up to `ramp.max` (capped at the task count), so a cold Bigtable can split its
-tablets before full load.
+tablets before full load. An ingest without `ramp.max` goes by the nodes the graph's Bigtable
+cluster can have, which its admin API tells ([`bigtable.py`](cave_pipeline/bigtable.py)): up to
+`A_NODE` pods for each.
+
+**A number that follows the table.** How many pods a Bigtable cluster feeds is not known
+beforehand, and it changes while the cluster splits tablets and adds nodes. A pod that waits for
+it uses little CPU. So with `job.ramp.adapt` the driver, which polls a running layer anyway, reads
+the pods' CPU from the metrics API at each poll and sets the Job's parallelism:
+[`crowd.py`](cave_pipeline/crowd.py) is that rule, with no cluster in it.
+
+- It starts with as many as the nodes could feed and lets go, never the other way round: too few
+  pods cost wall time, too many only money for some minutes. The nodes give the first number
+  alone, as one of them feeds anything from 2 to 14 pods, by layer and volume.
+- CPU alone does not tell a pod that waits from one that never uses more. A change of their
+  number does: where they wait for the table, twice as many do no more together, and a quarter
+  fewer no less. So pods that use little go, at most a quarter at a time; of all others more are
+  tried, and again as long as more of them do more.
+- Fewer are held against the number that did the most together, however many steps down they
+  are, not against the one just before. CPU readings are off at times, and of pods that never use
+  half of their CPU a quarter would go again and again, each step looking right. Where the fewer
+  do less, that number comes back.
+- What is found so holds until the pods use a tenth more than then, or for half an hour, then for
+  twice as long each time: the table may have changed its pace just as it was tried.
+- Lowering a Job's parallelism ends the youngest pods first and counts as no failure. Their
+  batches are the next to start: done chunks skip, and the few in hand were given back.
+- Pods the metrics do not tell of count as busy, so without a metrics API a layer has as many as
+  it can, as without `adapt`.
+- A number somebody else sets, as `pipeline scale` does, ends the rule's say in that layer until
+  the run is resumed. So while a run goes on, `pipeline apply` only ever lowers it, to a new
+  `ramp.max`, and says so.
 
 ## Configuration model
 
@@ -366,6 +420,8 @@ URL at Postgres and the same code shares state across machines.
 | No completion gate | an upstream may be satisfied by any means; a missing one fails loudly | the orchestrator deciding "done" (brittle, blocks re-runs) |
 | Foreground driver | simplest thing that delivers pause/resume | a detached background driver (added complexity for no gain) |
 | Per-chunk lock for ingest only | ingest is non-idempotent; the rest are overwrites | locking everything (needless Bigtable cost) |
+| Chunks in hand set by the pod from its cgroup | it sees its own use within seconds, and needs no permission | a number for each layer in the yml (right for one table and one volume); the driver (it would have to start the pods anew) |
+| Worker number set by the driver from pod CPU | what the table feeds shows there first, and the driver has the permission and the timer already | the cluster's own autoscaler (a Job has no scale subresource); Bigtable's load metrics (minutes late, one more permission, and other tables' load is in them) |
 | Poll, don't watch | completion is a sticky terminal condition; lag is nil against minute/hour layers; the driver already needs a timer for ramp + cost | a k8s watch stream (lossy events, extra machinery) |
 | Recorded, not derived, cost | pod runtimes vanish with GC; record quantities, price at read time | trusting Autopilot's rounding / deriving from job wall-time |
 | Backend-agnostic SQLAlchemy | local SQLite for dev, one config line to a shared server | a database hard-wired to one backend |

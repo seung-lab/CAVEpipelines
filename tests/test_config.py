@@ -1,8 +1,12 @@
+import dataclasses
+import pathlib
+
 import pytest
 import yaml
 
-from cave_pipeline import config
+from cave_pipeline import config, manifest
 
+EXAMPLE = pathlib.Path(__file__).parent.parent / "config" / "pipeline-example.yml"
 BASE = {"graph_id": "g", "images": {"pcg": "repo/pcg:v3.2.0"}}
 
 
@@ -64,11 +68,22 @@ def test_every_workloads_start_layer_is_validated_up_front(tmp_path):
 
 
 @pytest.mark.parametrize("bad", [1.5, "two", [2], -1])
-def test_processes_per_vcpu_must_be_a_whole_count(tmp_path, bad):
-    """Stored raw it breaks inside the pod: 1.5 ships PCG_N_PROCESSES="21.0", and a
-    non-numeric value raises TypeError mid-deploy, after the cluster is mutated."""
-    _write(tmp_path, "pipeline.yml", {**BASE, "job": {"processes_per_vcpu": bad}})
-    with pytest.raises(SystemExit, match="processes_per_vcpu must be"):
+@pytest.mark.parametrize(
+    "key", ["processes_per_vcpu", "batch_divisor", "chunks_per_vcpu"]
+)
+def test_counts_must_be_whole(tmp_path, key, bad):
+    """Stored raw it breaks inside the pod: 1.5 ships PCG_N_PROCESSES="21.0" or
+    PCG_BATCH_SIZE="666.0", and a non-numeric value raises TypeError mid-deploy, after the
+    cluster is mutated."""
+    _write(tmp_path, "pipeline.yml", {**BASE, "job": {key: bad}})
+    with pytest.raises(SystemExit, match=f"{key} must be"):
+        config.load()
+
+
+@pytest.mark.parametrize("key, least", [("batch_divisor", 1), ("chunks_per_vcpu", 0)])
+def test_a_count_below_its_least_is_refused(tmp_path, key, least):
+    _write(tmp_path, "pipeline.yml", {**BASE, "job": {key: least - 1}})
+    with pytest.raises(SystemExit, match=f"{key} must be >= {least}"):
         config.load()
 
 
@@ -89,10 +104,11 @@ def test_empty_job_scalar_takes_its_declared_default(tmp_path):
         "graph_id: g\nimages: {pcg: x:v3.2.0}\n"
         "job:\n  processes_per_vcpu:\n  batch_size:\n  parallel: false\n"
     )
-    job = config.load().job
-    assert job.processes_per_vcpu == config.PROCESSES_PER_VCPU
-    assert job.batch_size == 1000
-    assert job.parallel is False  # an explicit false is a value, not "unset"
+    for workload, batch in (("meshing", 1000), ("ingest", 250)):
+        job = config.load(workload=workload).job
+        assert job.processes_per_vcpu == config.PROCESSES_PER_VCPU
+        assert job.batch_size == batch
+        assert job.parallel is False  # an explicit false is a value, not "unset"
 
 
 def test_accepted_compute_classes_are_all_selectable():
@@ -154,8 +170,8 @@ def test_bare_yaml_blocks_load_as_defaults(tmp_path):
         "graph_id: g\nimages: {pcg: x:v3.2.0}\n"
         "job:\nbigtable:\nworkload_identity:\nsecret_files:\ncommands:\n"
     )
-    cfg = config.load()
-    assert cfg.job.batch_size == 1000
+    cfg = config.load(workload="meshing")
+    assert cfg.job == config.Job()
     assert cfg.secret_files == {} and cfg.commands == {}
 
 
@@ -223,7 +239,7 @@ def test_present_but_empty_keys_take_the_declared_default(tmp_path):
         "bigtable: {project: , instance: inst}\n"
         "job: {ramp: {start: , factor: 3}}\n"
     )
-    cfg = config.load()
+    cfg = config.load(workload="meshing")
     assert cfg.namespace == "default"
     assert cfg.region == "" and cfg.zone == ""
     assert cfg.secret_name == "cloud-volume-secrets"
@@ -344,6 +360,59 @@ def test_resource_curves_and_workload_merge(tmp_path):
     assert cfg.job.resources.memory.base == 2  # workload-added curve
     # int-coerced layer keys; memory absent means "fall back to the curve"
     assert cfg.job.resources.overrides[9] == config.Override(cpu=30, memory=None)
+
+
+def test_an_ingest_needs_no_settings(tmp_path):
+    """Its workers grow with the layer and take smaller batches there, up to where a chunk
+    is so large that one has a large worker for itself."""
+    _write(tmp_path, "pipeline.yml", BASE)
+    job = config.load(workload="ingest").job
+    sizes = [manifest.normalized_requests(job, layer) for layer in range(2, 13)]
+    assert [cpu for cpu, _ in sizes] == [1] * 5 + [8] * 6  # layers 2 to 6, 7 to 12
+    memory = [gib for _, gib in sizes]
+    assert memory == sorted(memory) and memory[0] == 1.25 and 2.5 < memory[4] < 2.7
+    assert set(memory[5:]) == {16}
+    batches = [manifest.batch_for(job, layer) for layer in range(2, 8)]
+    assert batches == [250, 83, 27, 9, 3, 1]
+    ramp = job.ramp
+    assert (ramp.start, ramp.factor, ramp.period, ramp.max) == (16, 2, 30, 0)
+    assert ramp.adapt
+    with pytest.raises(SystemExit, match="resources.cpu is required"):  # no other has any
+        manifest.requests_for(config.load(workload="meshing").job, 2)
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_what_the_file_says_of_an_ingest_counts(tmp_path, own):
+    """For all workloads or for it alone, and each thing by itself."""
+    said = {
+        "batch_size": 40,
+        "chunks_per_vcpu": 2,
+        "ramp": {"max": 300},
+        "resources": {
+            "memory": {"base": 3, "factor": 2},
+            "overrides": {5: {"cpu": 4}, 9: {"memory": 64}},
+        },
+    }
+    job = {"workloads": {"ingest": said}} if own else said
+    _write(tmp_path, "pipeline.yml", {**BASE, "job": job})
+    job = config.load(workload="ingest").job
+    assert job.ramp == config.Ramp(start=16, factor=2, period=30, max=300, adapt=True)
+    assert (job.batch_size, job.batch_divisor, job.chunks_per_vcpu) == (40, 3, 2)
+    asked = [manifest.requests_for(job, layer) for layer in (2, 5, 7, 9)]
+    assert asked == [(1, 3), (4, 24), (8, 96), (8, 64)]
+
+
+def test_the_example_leaves_an_ingest_to_itself_and_sizes_the_others(tmp_path):
+    (tmp_path / "pipeline.yml").write_text(EXAMPLE.read_text())
+    _write(tmp_path, "dataset.yml", {"data_source": {}})
+    job = config.load(workload="ingest").job
+    assert dataclasses.replace(job, perm_seed=config.INGEST.perm_seed) == config.INGEST
+    for workload in ("meshing", "l2cache", "migrate", "migrate_cleanup"):
+        job = config.load(workload=workload).job
+        assert manifest.requests_for(job, 6) == (16, 32)
+        assert manifest.chunks_at_once(job, 2) == (1, 1)
+        assert manifest.batch_for(job, 3) == 500 and job.ramp.max == 1024
+        assert not job.ramp.adapt
 
 
 def test_credentials_finds_the_key_however_deep_the_config_nests(tmp_path):

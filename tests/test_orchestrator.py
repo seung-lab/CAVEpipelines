@@ -123,6 +123,25 @@ def test_a_batch_whose_image_was_edited_mid_run_is_checked_again(monkeypatch, cf
     assert checked == ["repo/pcg:edited"]
 
 
+@pytest.mark.parametrize(
+    "adapt, most, top", [(False, 9, None), (True, 9, 9), (True, 0, 30)]
+)
+def test_the_layers_of_a_run_share_what_is_known_of_the_table(
+    monkeypatch, cfg, stub_layer_counts, adapt, most, top
+):
+    """The first climbs to the most that is said, or to what Bigtable's nodes feed."""
+    cfg.job.ramp.adapt, cfg.job.ramp.max = adapt, most
+    monkeypatch.setattr(ops.bigtable, "feeds", lambda c: 30)
+    monkeypatch.setattr(ops, "setup", lambda c, exist_ok=False: None)
+    stub_layer_counts({2: 1, 3: 1})
+    monkeypatch.setattr(ops, "top_layer", lambda c, counts: 3)
+    had = []
+    monkeypatch.setattr(ops, "run_layer", lambda c, layer, **kw: had.append(kw))
+    ops.run_workload(dataclasses.replace(cfg, workload="ingest"))
+    assert had == ([had[0]] * 2 if adapt else [{}, {}])
+    assert (had[0]["crowd"].top if had[0] else None) == top
+
+
 def test_run_workload_records_complete_then_failed(monkeypatch, cfg, stub_layer_counts):
     monkeypatch.setattr(ops, "setup", lambda c, exist_ok=False: None)
     stub_layer_counts({2: 1})

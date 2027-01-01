@@ -726,11 +726,10 @@ def usage_view(cfg, job_name: str, layer: int, rows: int = USAGE_ROWS) -> Group:
                 else "no cpu limit on this Job's pods"
             )
             notes.append(f"{over:,} pods over 105% of the cpu request - {cause}")
-    if sample:  # memory measured at 1 chunk/task must not size a layer that runs 8
-        notes.append(
-            f"sample: 1 chunk per task, the real layer runs "
-            f"{manifest.batch_for(cfg.job, layer)}"
-        )
+    batch = manifest.batch_for(cfg.job, layer)
+    if sample and annotations.get("batch_size") != str(batch):
+        # memory measured at 1 chunk/task must not size a layer that runs 8
+        notes.append(f"sample: 1 chunk per task, the real layer runs {batch}")
     # head's "[state]" is literal text that markup would eat as a tag, so it stays a
     # plain Text even though the usage lines below it do not
     lines = [Text(head, no_wrap=True, overflow="ellipsis")]

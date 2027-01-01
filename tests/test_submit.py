@@ -117,6 +117,35 @@ def test_submit_sizes_job_and_ramps_to_pmax(monkeypatch, cfg, no_cost_sample, no
     assert scaled == [8, 11]  # doubles, then caps at the task count
 
 
+@pytest.mark.parametrize("stays, most", [(False, 6), (True, 11)])
+def test_a_layer_whose_most_workers_are_not_said_goes_by_bigtable_s_nodes(
+    monkeypatch, cfg, no_cost_sample, no_sleep, stays, most
+):
+    """Unless somebody stays with it, who sees how many its table feeds."""
+    cfg.job.ramp.max, scaled = 0, []
+    crowd = SimpleNamespace(begin=lambda most: scaled.append(most) or most)
+    monkeypatch.setattr(ops.bigtable, "feeds", lambda c: 6)
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: None)
+    monkeypatch.setattr(ops.util, "read_n", lambda c, layer: 10001)
+    monkeypatch.setattr(cli.kube, "recreate_job", lambda ns, s: None)
+    monkeypatch.setattr(cli.kube, "set_parallelism", lambda ns, n, p: scaled.append(p))
+    ops.submit(cfg, 2, crowd=crowd if stays else None)
+    assert scaled == [most]
+
+
+def test_submit_leaves_the_number_of_workers_to_who_stays_with_the_layer(
+    monkeypatch, cfg, no_cost_sample, no_sleep
+):
+    asked, created, scaled = [], [], []
+    crowd = SimpleNamespace(begin=lambda most: asked.append(most) or 7)
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: None)
+    monkeypatch.setattr(ops.util, "read_n", lambda c, layer: 10001)
+    monkeypatch.setattr(cli.kube, "recreate_job", lambda ns, s: created.append(s))
+    monkeypatch.setattr(cli.kube, "set_parallelism", lambda ns, n, p: scaled.append(p))
+    ops.submit(cfg, 2, crowd=crowd)
+    assert (asked, created[0].spec.parallelism, scaled) == ([11], 7, [])
+
+
 def test_submit_uses_the_layer_adjusted_batch(
     monkeypatch, cfg, make_job, no_cost_sample, no_sleep
 ):

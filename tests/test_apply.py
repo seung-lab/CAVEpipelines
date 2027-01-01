@@ -1,12 +1,15 @@
 """`pipeline apply` — the reconcile of running layers from an edited pipeline.yml:
 in-place pod resize + parallelism, gated by a strict immutable-field drift check."""
 
+import dataclasses
+import os
 from types import SimpleNamespace
 
 import pytest
 from kubernetes.client import ApiException
 
-from cave_pipeline import kube, manifest, ops
+from cave_pipeline import config, kube, manifest, ops
+from cave_pipeline.db import state
 
 
 def _job(cfg, layer=2, completions=100, parallelism=4, run_id="deploy-1"):
@@ -58,12 +61,20 @@ def test_immutable_drift_ignores_run_id(cfg):
         (lambda c: setattr(c.job, "parallel", False), "parallel"),
         # the documented OOM remedy: it only reaches pods via a resubmit, so it must drift
         (lambda c: setattr(c.job, "processes_per_vcpu", 1), "processes_per_vcpu"),
+        (lambda c: setattr(c.job, "chunks_per_vcpu", 1), "chunks_per_vcpu"),
     ],
 )
 def test_immutable_drift_flags_each_changed_field(cfg, mutate, field):
     job = _job(cfg)  # built from the original cfg
     mutate(cfg)  # operator edits the yml after the Job is running
     assert field in {f for f, _, _ in manifest.immutable_drift(cfg, 2, job)}
+
+
+def test_a_job_from_before_a_setting_has_not_drifted_from_it(cfg):
+    job = _job(cfg)
+    for key in manifest.PROCESS_FIELDS:
+        del job.metadata.annotations[key]
+    assert manifest.immutable_drift(cfg, 2, job) == []
 
 
 def test_immutable_drift_ignores_a_resource_edit(cfg, container_env):
@@ -176,6 +187,38 @@ def test_reconcile_resizes_running_drifted_pods_and_scales(cfg, fake_kube):
     assert fake_kube.resized == [("p-old", desired)]
 
 
+@pytest.mark.parametrize(
+    "most, running, set_to", [(10, 4, []), (10, 12, [10]), (0, 4, [])]
+)
+def test_reconcile_leaves_a_number_that_a_run_adapts_below_the_most(
+    cfg, fake_kube, monkeypatch, most, running, set_to
+):
+    """What its driver found out while the layer ran is not undone by a new size."""
+    state.start_run(cfg, {"ingest"}, parallel=True, pid=os.getpid())
+    cfg.job.ramp.adapt, cfg.job.ramp.max = True, most
+    fake_kube.jobs, said = [_job(cfg, completions=100, parallelism=running)], []
+    monkeypatch.setattr(ops, "note", said.append)
+    ops.reconcile(cfg)
+    assert [number for _, number in fake_kube.parallelism] == set_to
+    assert ("`pipeline scale 2 <n>`" in said[0]) == (not set_to)
+
+
+@pytest.mark.parametrize("run", ["none", "paused", "stalled", "by the file"])
+def test_reconcile_raises_a_number_that_nobody_adapts(cfg, fake_kube, monkeypatch, run):
+    """Of a layer that was submitted by itself, or whose run has stopped or goes by what
+    the file says."""
+    if run != "none":
+        pid = None if run == "stalled" else os.getpid()
+        state.start_run(cfg, {"ingest"}, parallel=True, pid=pid)
+    if run == "paused":
+        state.set_run_status(cfg, state.PAUSED)
+    monkeypatch.setattr(ops.bigtable, "feeds", lambda c: 30)
+    cfg.job.ramp.adapt, cfg.job.ramp.max = run != "by the file", 0
+    fake_kube.jobs = [_job(cfg, completions=100, parallelism=4)]
+    ops.reconcile(cfg)
+    assert [number for _, number in fake_kube.parallelism] == [30]
+
+
 def test_reconcile_skips_layer_on_immutable_drift(cfg, fake_kube):
     job = _job(cfg, parallelism=4)
     cfg.job.perm_seed = 99  # operator changed an immutable field
@@ -183,6 +226,23 @@ def test_reconcile_skips_layer_on_immutable_drift(cfg, fake_kube):
     fake_kube.pods = [_pod("p", "Running", "ingest", {"cpu": "1", "memory": "1Gi"})]
     ops.reconcile(cfg)
     assert fake_kube.parallelism == [] and fake_kube.resized == []
+
+
+@pytest.mark.parametrize("job, each", [(config.Job(), 1), (config.INGEST, 27)])
+def test_a_sample_worker_has_a_batch_where_it_builds_chunks_side_by_side(
+    cfg, container_env, monkeypatch, job, each
+):
+    """With fewer it would not come to as many as a real one, nor to its memory."""
+    made = []
+    sizes = config.Resources(cpu=config.Curve(1), memory=config.Curve(1))
+    cfg.job = dataclasses.replace(job, resources=job.measured or sizes)
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: None)
+    monkeypatch.setattr(ops.kube, "recreate_job", lambda ns, spec: made.append(spec))
+    ops.sample(cfg, 4, 8)
+    assert container_env(made[0])["PCG_BATCH_SIZE"] == str(each)
+    assert made[0].spec.completions == made[0].spec.parallelism == 8
+    notes = made[0].metadata.annotations
+    assert (notes["chunks"], notes["sample"]) == (str(8 * each), "true")
 
 
 @pytest.mark.parametrize("kind", ["complete", "sample", "suspended"])

@@ -80,6 +80,11 @@ class WorkerEnv(NamedTuple):
     perm_seed: str
     batch_size: str
     n_processes: str  # the pod's process budget; pools never exceed it
+    chunks_at_once: str  # how many chunks share that budget at first, each its part of it
+    chunks_at_most: str  # up to how many later, as large a part each, if it has room
+    cpu: str  # what the pod asked for, in thousandths of a processor
+    memory: str  # and in bytes
+    failed_before: str  # how often the pod's batch failed before
     index: str  # set by Kubernetes on an Indexed Job, never by the operator
 
 
@@ -142,6 +147,11 @@ STANDARD = Standard(
         perm_seed="PCG_PERM_SEED",
         batch_size="PCG_BATCH_SIZE",
         n_processes="PCG_N_PROCESSES",
+        chunks_at_once="PCG_CHUNKS_AT_ONCE",
+        chunks_at_most="PCG_CHUNKS_AT_MOST",
+        cpu="PCG_CPU",
+        memory="PCG_MEMORY",
+        failed_before="PCG_FAILED_BEFORE",
         index="JOB_COMPLETION_INDEX",
     ),
     pod_env=PodEnv(

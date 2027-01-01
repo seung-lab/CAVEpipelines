@@ -12,15 +12,17 @@ through to `setup`.
 import contextlib
 import hashlib
 import os
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
+from typing import ClassVar
 
 import yaml
 
 CONFIG_DIR = "config"
 ENV_CONFIGMAP = "pcg-env"
 ATOMIC_LAYER = 2  # supervoxels; every graph is built from here up
-# builders block on Bigtable at ~6% of a core, so one worker per vCPU idles the pod
+# a builder waits on Bigtable a good part of its time, so one per vCPU idles the pod
 PROCESSES_PER_VCPU = 2
+LARGE = 7  # from this layer up an ingest's chunk is large: all of a worker build one
 # Pod-billed classes. "" is the default class, requested by omitting the selector — there is
 # no selectable name for it. A custom class is pod-billed only if its priorities use
 # podFamily, which the name cannot show, so it is refused here.
@@ -51,7 +53,8 @@ class Ramp:
     start: int = 4
     factor: int = 2
     period: int = 60
-    max: int = 256
+    max: int = 256  # 0: as many as the nodes of the graph's Bigtable can feed
+    adapt: bool = False  # as many as the table feeds, in a run that stays with its layers
 
 
 @dataclass
@@ -85,18 +88,41 @@ class Resources:
 @dataclass
 class Job:
     perm_seed: int = 0
-    batch_size: int = 1000
+    batch_size: int = 1000  # chunks per task at layer 2
+    batch_divisor: int = 2  # divides it once more with every layer above 2
     start_layer: int = ATOMIC_LAYER  # first layer to submit; below it is assumed built
     parallel: bool = True  # process pool sized by the pod's cpu request, not the node's
     # workers per billed vCPU; above 1 splits the memory request that many ways
     processes_per_vcpu: int = PROCESSES_PER_VCPU
+    # chunks a worker builds side by side for each vCPU, a process each. 0: an ingest's
+    # finds out how many it has room for, any other's builds one after another
+    chunks_per_vcpu: int = 0
     compute_class: str = ""
     task_retries: int = 3  # per-task retry budget before the task is dead
     max_failed_tasks: int = 50  # dead tasks tolerated before the layer aborts
     ramp: Ramp = field(default_factory=Ramp)
-    resources: Resources = (
-        None  # per-pod requests (cpu/memory curves); None = default base
+    resources: Resources = None  # per-pod requests (cpu/memory curves)
+    # sizes that hold where `resources` says nothing; no key of the yml
+    measured: ClassVar[Resources | None] = None
+
+
+class IngestJob(Job):
+    """An ingest's. Its sizes were measured on two volumes, of 11,000 and 17,000
+    supervoxels a chunk. Below `LARGE` they hold three chunks at once, which keep a vCPU
+    at work where the table answers fast, and from there up one."""
+
+    measured = Resources(
+        cpu=Curve(1),
+        memory=Curve(1.25, factor=1.2),
+        # more layers than any grid has
+        overrides=dict.fromkeys(range(LARGE, 32), Override(cpu=8, memory=16)),
     )
+
+
+# what an ingest goes by where the yml says nothing
+INGEST = IngestJob(
+    batch_size=250, batch_divisor=3, ramp=Ramp(start=16, period=30, max=0, adapt=True)
+)
 
 
 @dataclass
@@ -179,21 +205,19 @@ def _start_layer(path: str, value) -> int:
     return layer
 
 
-def _processes_per_vcpu(path: str, value) -> int:
-    """A whole number >= 0 (0 and 1 both mean one worker).
+def _whole(path: str, key: str, value, least: int) -> int:
+    """`job.<key>` as a whole number >= `least`.
 
-    Stored raw it breaks inside the pod: 1.5 ships PCG_N_PROCESSES="21.0"."""
+    Stored raw it breaks inside the pod: 1.5 processes ship PCG_N_PROCESSES="21.0"."""
     try:
-        procs = int(value)
-        if procs != float(value):
+        whole = int(value)
+        if whole != float(value):
             raise ValueError(value)
     except (TypeError, ValueError, OverflowError):
-        raise SystemExit(
-            f"{path}: job.processes_per_vcpu must be a whole number, got {value!r}"
-        )
-    if procs < 0:
-        raise SystemExit(f"{path}: job.processes_per_vcpu must be >= 0, got {procs}")
-    return procs
+        raise SystemExit(f"{path}: job.{key} must be a whole number, got {value!r}")
+    if whole < least:
+        raise SystemExit(f"{path}: job.{key} must be >= {least}, got {whole}")
+    return whole
 
 
 def _check_start_layers(path: str, raw: dict) -> None:
@@ -280,7 +304,8 @@ def load(name: str | None = None, workload: str | None = None) -> Config:
     raw_job = dict(raw.get("job") or {})
     workload = workload or raw.get("workload", "ingest")
     raw_job = _merge(raw_job, (raw_job.pop("workloads", None) or {}).get(workload) or {})
-    ramp = _block(Ramp, raw_job.pop("ramp", None))
+    own = INGEST if workload == "ingest" else Job()
+    ramp = _over(own.ramp, raw_job.pop("ramp", None))
     if ramp.start < 1 or ramp.factor <= 1:  # else submit's ramp loop never terminates
         raise SystemExit(f"{path}: job.ramp start must be >= 1 and factor > 1")
     # checked after the workload merge, so an override cannot smuggle a class in unseen.
@@ -296,10 +321,11 @@ def load(name: str | None = None, workload: str | None = None) -> Config:
     _check_start_layers(path, raw)
     if "start_layer" in raw_job:  # coerce here; stored raw it breaks deep inside a run
         raw_job["start_layer"] = _start_layer(path, raw_job["start_layer"])
-    if raw_job.get("processes_per_vcpu") is not None:  # same: raw, it breaks in the pod
-        raw_job["processes_per_vcpu"] = _processes_per_vcpu(
-            path, raw_job["processes_per_vcpu"]
-        )
+    # 0 and 1 processes both mean one worker; a divisor of 1 keeps the batch flat
+    counts = {"processes_per_vcpu": 0, "batch_divisor": 1, "chunks_per_vcpu": 0}
+    for key, least in counts.items():
+        if raw_job.get(key) is not None:  # same: raw, it breaks in the pod
+            raw_job[key] = _whole(path, key, raw_job[key], least)
     resources = _resources(raw_job.pop("resources", None))
     for dead in ("cpu", "memory"):
         if dead in raw_job:
@@ -322,12 +348,7 @@ def load(name: str | None = None, workload: str | None = None) -> Config:
         workload_identity=_block(WorkloadIdentity, raw.get("workload_identity")),
         bigtable=bt,
         dataset=dataset,
-        # _block's present-but-empty rule, applied to the splatted job scalars
-        job=Job(
-            ramp=ramp,
-            resources=resources,
-            **{k: v for k, v in raw_job.items() if v is not None},
-        ),
+        job=_over(own, raw_job | {"ramp": ramp, "resources": resources}),
         workload=workload,
         secret_name=_value(raw, "secret_name", "cloud-volume-secrets"),
         persistent_util=_value(raw, "persistent_util", True),
@@ -348,6 +369,12 @@ def _block(cls, raw):
     """One yaml block as its config dataclass, dropping keys left present-but-empty so the
     field's declared default is the only place that default is written."""
     return cls(**{k: v for k, v in (raw or {}).items() if v is not None})
+
+
+def _over(own, raw):
+    """`own`, a config dataclass, with what one yaml block says in place of its values. A
+    key left present-but-empty says nothing."""
+    return replace(own, **{k: v for k, v in (raw or {}).items() if v is not None})
 
 
 def _value(raw: dict, key: str, default):

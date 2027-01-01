@@ -13,7 +13,7 @@ This package builds what [PyChunkedGraph](https://github.com/CAVEconnectome/PyCh
 - Building a graph is millions of small pieces of work, each on one box of the volume, and each step up puts together what the step below made.
 - This package gives that work to as many machines as you allow, sees to it that every piece is done, and tells you what it cost.
 - There is no queue, and no server to keep running. Each worker finds out by itself which pieces are its own, does them and ends.
-- The machines are spare ones, which Google sells 60 to 91% cheaper and may take back at any time. Work lost that way is done again by itself.
+- The machines are spare ones, which Google sells for less and may take back at any time. Work lost that way is done again by itself.
 
 ### Which words mean what
 | word | meaning |
@@ -95,8 +95,8 @@ It needs Python 3.11, Terraform 1.6, Helm 3.13 and kubectl 1.30, or later ones, 
 | nothing here removes a graph or its meshes | they are what people work on |
 
 ### What does it cost
-- Google bills each worker for the processors and memory it asks for, by the second, used or not. [SIZING.md](SIZING.md) says how to find out what a layer needs, and what else keeps the bill low.
-- The cluster itself costs $0.10 an hour, about $74 a month. Google's free credit covers one for each billing account.
+- Google bills each worker for the processors and memory it asks for, by the second, used or not. [SIZING.md](SIZING.md) says how to find out what a layer needs, and what else the bill depends on.
+- The cluster itself has a fee for each hour it stands, with no worker in it too. [Google's page](https://cloud.google.com/kubernetes-engine/pricing) says how much, and what of it is free.
 - `pipeline costs <layer>` says what a layer has cost, and `pipeline runs` lists every run. Both are estimates.
 
 ### What to read next

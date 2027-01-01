@@ -2,7 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from cave_pipeline import ops
+from cave_pipeline import config, ops
+from cave_pipeline.crowd import Crowd
 from cave_pipeline.db import state
 
 _CONDS = {
@@ -97,6 +98,94 @@ def test_run_layer_attaches_when_drift_only_changes_scheduling(
     with pytest.raises(ZeroDivisionError):  # reached the poll, so it attached
         ops.run_layer(running_run, 2)
     assert not submitted
+
+
+@pytest.mark.parametrize(
+    "at_most, key",
+    [(None, "processes_per_vcpu"), ("1", "processes_per_vcpu"), ("3", "chunks_per_vcpu")],
+)
+def test_a_layer_out_of_memory_is_told_the_setting_that_counts_there(
+    monkeypatch, running_run, make_job, at_most, key
+):
+    """By what its pods were made with: a run has layers of several workloads."""
+    job = make_job(active=1, annotations={"run-id": state.get_run(running_run).run_id})
+    env = job.spec.template.spec.containers[0].env
+    told = next(one for one in env if one.name == "PCG_CHUNKS_AT_MOST")
+    told.value = at_most
+    killed = SimpleNamespace(metadata=SimpleNamespace(uid="e"))
+    events, looks, said = iter([[], [killed]]), iter([False, True]), []
+    monkeypatch.setattr(ops.kube, "oom_events", lambda ns: next(events))
+    monkeypatch.setattr(ops.kube, "list_jobs", lambda ns: [job])
+    monkeypatch.setattr(ops, "note", said.append)
+    ops._watch_oom(running_run, SimpleNamespace(wait=lambda seconds: next(looks)))
+    assert [f"set job.{key} lower" in one for one in said] == [True]
+
+
+@pytest.mark.parametrize("image", [None, "repo/pcg:old"])
+def test_a_layer_that_is_started_begins_with_its_crowd_s_number(
+    monkeypatch, running_run, make_job, no_cost_sample, image
+):
+    """Where it has no Job yet, and where the one it has was made with another image."""
+    crowd, started = Crowd(running_run.job.ramp, 30, 256), []
+    there = make_job(conditions=_CONDS["running"], image=image) if image else None
+    jobs = iter([there, make_job(conditions=_CONDS["complete"], succeeded=5)])
+    monkeypatch.setattr(ops, "_read_job", lambda c, layer: next(jobs))
+
+    def submit(c, layer, crowd=None):
+        started.append((layer, crowd))
+
+    monkeypatch.setattr(ops, "submit", submit)
+    ops.run_layer(running_run, 2, crowd=crowd)
+    assert started == [(2, crowd)]
+
+
+@pytest.mark.parametrize(
+    "most, batches, by_hand, had",
+    [
+        (80, 1000, None, [40, 80, 60]),
+        (0, 1000, None, [40, 80, 60]),
+        (80, 1000, 50, [40, 80, 50]),
+        (80, 80, None, [40, 80]),
+    ],
+)
+def test_a_layer_has_the_workers_its_table_feeds(
+    monkeypatch,
+    running_run,
+    make_job,
+    no_cost_sample,
+    no_sleep,
+    most,
+    batches,
+    by_hand,
+    had,
+):
+    """One that runs already, by what the metrics tell of them, whether or not the file
+    says a most: until somebody sets a number by hand, and while some batches wait for a
+    worker."""
+    ramp = config.Ramp(start=16, factor=2, period=30, max=most, adapt=True)
+    running_run.job.ramp = ramp
+    job, numbers = make_job(chunks=batches, active=80, ready=80), []
+    job.spec.parallelism = 40
+
+    def read(c, layer, looks=iter(range(50))):  # noqa: B008 - one for all calls
+        look = next(looks)
+        if look == 5 and by_hand:
+            job.spec.parallelism = by_hand
+        if look == 16:  # the first that go
+            job.status.conditions = _CONDS["complete"]
+        numbers.append(job.spec.parallelism)
+        return job
+
+    def scale(ns, name, number):
+        job.spec.parallelism = number
+
+    usage = {"name": "ingest", "usage": {"cpu": "330m", "memory": "1Gi"}}  # of 1 cpu
+    pods = [{"metadata": {"name": f"p{n}"}, "containers": [usage]} for n in range(80)]
+    monkeypatch.setattr(ops, "_read_job", read)
+    monkeypatch.setattr(ops.kube, "set_parallelism", scale)
+    monkeypatch.setattr(ops.kube, "pod_metrics", lambda ns, name: pods)
+    ops.run_layer(running_run, 2, crowd=Crowd(running_run.job.ramp, 30, 80))
+    assert list(dict.fromkeys(numbers)) == had
 
 
 def test_run_layer_stops_cleanly_when_job_vanishes(

@@ -31,6 +31,11 @@ BASE = {
         "logging/__init__.py",
         "collections/__init__.py",
         "collections/abc.py",
+        "contextlib.py",
+        "functools.py",
+        "multiprocessing/__init__.py",
+        "multiprocessing/connection.py",
+        "signal.py",
     )
 }
 
@@ -39,6 +44,7 @@ VENV = {
     for name in (
         "__init__.py",
         "distribution/__init__.py",
+        "distribution/crew.py",
         "distribution/exit_codes.py",
         "distribution/grid.py",
         "distribution/harness.py",

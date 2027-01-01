@@ -294,7 +294,7 @@ def apply(cfg):
     ops.reconcile(cfg)
 
 
-@cli.command(help="run N scattered chunks of a layer to size CPU/memory")
+@cli.command(help="run N workers on scattered chunks of a layer to size CPU/memory")
 @_LAYER
 @click.argument("count", type=int)
 @pass_cfg

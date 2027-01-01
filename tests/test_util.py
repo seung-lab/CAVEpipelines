@@ -458,6 +458,19 @@ def test_usage_view_reports_pods_that_are_not_reporting(monkeypatch, cfg):
     assert "2 active pods not reporting yet" in text
 
 
+@pytest.mark.parametrize("each, told", [("1", True), ("500", False)])
+def test_usage_view_tells_of_a_sample_with_less_than_a_batch(
+    monkeypatch, cfg, each, told
+):
+    """Its memory would size a layer that holds a whole one too small."""
+    job = _fake_job()
+    job.metadata.annotations = {"sample": "true", "batch_size": each}
+    monkeypatch.setattr(util.kube, "read_job", lambda ns, n: job)
+    monkeypatch.setattr(util.kube, "pod_metrics", lambda ns, n: [])
+    text = _view_text(util.usage_view(cfg, "ingest-l3", 3))
+    assert ("sample: 1 chunk per task, the real layer runs 500" in text) == told
+
+
 def test_status_table_shows_pending_layers(monkeypatch, cfg):
     def _raise(*a, **k):
         raise RuntimeError("no nodes")

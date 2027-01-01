@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 from kubernetes import client
 
@@ -146,6 +148,95 @@ def test_job_spec_ships_the_process_count_matching_the_request(cfg, container_en
     assert _container(job)["resources"]["requests"]["cpu"] == "14750m"
 
 
+@pytest.fixture
+def told(cfg, container_env):
+    """What a pod of a layer is told: its processes, and how many chunks it has in hand at
+    first and at the most."""
+    names = ("PCG_N_PROCESSES", "PCG_CHUNKS_AT_ONCE", "PCG_CHUNKS_AT_MOST")
+
+    def of(layer):
+        env = container_env(_job(cfg, layer=layer))
+        return tuple(int(env[name]) for name in names)
+
+    return of
+
+
+def test_a_pod_builds_as_many_chunks_at_once_as_the_file_says(cfg, told):
+    """A file that does not say has all its processes share one chunk after another."""
+    _curves(cfg)
+    assert [told(layer) for layer in (2, 5)] == [(2, 1, 1), (28, 1, 1)]
+    cfg.job.chunks_per_vcpu = 3
+    assert [told(layer) for layer in (2, 4)] == [(3, 3, 3), (18, 18, 18)]
+    cfg.job.batch_size, cfg.job.batch_divisor = 80, 4
+    assert told(4) == (12, 5, 5)  # as many chunks as a batch has there
+    cfg.job.parallel = False
+    assert told(4) == (1, 1, 1)
+
+
+def test_an_ingest_s_pod_has_what_it_has_room_for_in_hand(cfg, told):
+    """At first as many as its processors and its memory are measured to hold, and no more
+    than twice that. From layer 7 up a chunk is large, and it has one."""
+    cfg.job = config.INGEST
+    assert [told(layer) for layer in range(2, 9)] == [
+        *[(3, 3, 6)] * 4,
+        (3, 3, 3),  # a batch has no more there
+        *[(16, 1, 1)] * 2,
+    ]
+
+
+@pytest.mark.parametrize(
+    "layer, cpu, memory, first",
+    [
+        (2, 1, 1.25, 3),
+        (2, 4, 4, 9),  # memory for nine
+        (2, 1, 5, 3),  # processors for three
+        (2, 4, 5, 12),
+        (2, 0.5, 0.5, 1),
+        (4, 2, 3.6, 6),  # a chunk of layer 4 takes 1.44 times as much
+        (7, 30, 110, 1),
+    ],
+)
+def test_sizes_of_one_s_own_set_how_many_chunks_an_ingest_s_pod_begins_with(
+    cfg, layer, cpu, memory, first
+):
+    sizes = config.Resources(overrides={layer: config.Override(cpu, memory)})
+    cfg.job = dataclasses.replace(config.INGEST, batch_size=1000, resources=sizes)
+    most = 1 if layer == 7 else 2 * first
+    assert manifest.chunks_at_once(cfg.job, layer) == (first, most)
+
+
+def test_sizes_that_are_measured_hold_where_the_file_says_nothing(cfg):
+    """And are taken as they are, as an override is."""
+    sizes = config.Resources(
+        memory=config.Curve(base=2), overrides={3: config.Override(cpu=2, memory=None)}
+    )
+    job = dataclasses.replace(config.INGEST, resources=sizes)
+    asked = [manifest.normalized_requests(job, layer) for layer in (2, 3, 7, 20)]
+    assert asked == [(1, 2), (2, 2), (8, 8), (8, 8)]
+    job = dataclasses.replace(job, resources=None)
+    asked = [manifest.normalized_requests(job, layer) for layer in (2, 7, 20)]
+    assert asked == [(1, 1.25), (8, 16), (8, 16)]
+
+
+def test_a_pod_is_told_what_it_asks_for(cfg):
+    """By the cluster, which may have raised it."""
+    env = {one["name"]: one for one in _container(_job(cfg))["env"]}
+    fields = [
+        env[name]["valueFrom"]["resourceFieldRef"] for name in ("PCG_CPU", "PCG_MEMORY")
+    ]
+    assert [(one["resource"], one["divisor"]) for one in fields] == [
+        ("requests.cpu", "1m"),
+        ("requests.memory", "1"),
+    ]
+
+
+def test_a_worker_is_told_how_often_its_batch_failed(cfg):
+    env = _pod_spec(_job(cfg))["containers"][0]["env"]
+    failed = next(e for e in env if e["name"] == "PCG_FAILED_BEFORE")
+    path = failed["valueFrom"]["fieldRef"]["fieldPath"]
+    assert path == "metadata.annotations['batch.kubernetes.io/job-index-failure-count']"
+
+
 def test_job_spec_renders_layer_requests(cfg):
     _curves(cfg)
     req = _container(_job(cfg))["resources"]["requests"]
@@ -228,6 +319,7 @@ def test_status_annotations_and_optional_secret(cfg):
         "batch_size": "1000",
         "parallel": "True",
         "processes_per_vcpu": "2",
+        "chunks_per_vcpu": "0",
         "run-id": "",
     }
     assert _job(cfg, run_id="r1")["metadata"]["annotations"]["run-id"] == "r1"
@@ -237,6 +329,16 @@ def test_status_annotations_and_optional_secret(cfg):
 
 def test_sample_uses_batch_size_one(cfg):
     assert _job(cfg, batch_size=1)["metadata"]["annotations"]["batch_size"] == "1"
+
+
+def test_batch_divisor_sets_how_fast_batches_shrink(cfg):
+    cfg.job.batch_divisor = 4
+    assert [manifest.batch_for(cfg.job, layer) for layer in range(2, 9)] == [
+        *(1000, 250, 62, 15, 3),
+        *(1, 1),  # never below one chunk
+    ]
+    cfg.job.batch_divisor = 1
+    assert manifest.batch_for(cfg.job, 9) == 1000  # flat
 
 
 def test_batch_size_halves_per_layer(cfg, container_env):

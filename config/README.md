@@ -44,19 +44,21 @@ cp config/dataset-example.yml config/dataset.yml
 
 **How large, and how many**
 
-What to choose for these is in [SIZING.md](../SIZING.md).
+[An ingest works all of these out by itself](../SIZING.md#what-does-an-ingest-work-out-by-itself), and what is set for it counts before that. The other workloads need the sizes, and how to find them is in [SIZING.md](../SIZING.md).
 
 | setting | meaning |
 |---|---|
-| `job.batch_size` | how many chunks one worker gets in layer 2 |
+| `job.batch_size`, `job.batch_divisor` | how many chunks one worker gets in layer 2, and what that is divided by, once more with every layer above it |
 | `job.resources` | processors and memory of a worker, by layer |
 | `job.compute_class` | a kind of machine other than the general one |
-| `job.ramp` | how many workers a layer starts with, how fast they grow in number, and up to how many |
-| `job.parallel`, `job.processes_per_vcpu` | whether a worker builds the chunks of upper layers with several processes, and how many for each processor |
+| `job.ramp` | how many workers a layer starts with, how fast they grow in number, and up to how many. `max: 0` goes by the nodes of your Bigtable |
+| `job.ramp.adapt` | whether a whole run keeps [only as many as the table feeds](../SIZING.md#how-many-workers-run-at-once); unless set, an ingest does and nothing else |
+| `job.parallel`, `job.processes_per_vcpu` | whether a worker has several processes, and how many for each processor where they share a chunk |
+| `job.chunks_per_vcpu` | [how many chunks a worker builds at once](../SIZING.md#what-does-a-worker-do-with-several-processes) for each processor. Unless set, an ingest's finds out, and any other builds one |
 | `job.task_retries` | how often a batch is tried again before it counts as failed |
 | `job.max_failed_tasks` | how many batches may fail before the layer stops |
 | `job.perm_seed` | which order the chunks are mixed into; the same number gives the same order |
-| `job.workloads.<name>` | any of these for one workload alone |
+| `job.workloads.<name>` | any of these for one workload alone, where they count before what stands in `job`. The example has a block for each but ingest |
 | `job.workloads.<name>.start_layer` | the first layer to run, 2 unless set |
 
 - **Take `start_layer` out again** once you have started again in the middle of a graph with it. Every layer below it is taken for built, so on a new graph it would leave out real work.

@@ -7,6 +7,7 @@ functions with no click context, so `deploy --oneshot` composes them directly.
 import base64
 import concurrent.futures
 import contextlib
+import functools
 import graphlib
 import os
 import shutil
@@ -19,7 +20,19 @@ import click
 import yaml
 from kubernetes.client import ApiException
 
-from . import config, costs, kube, manifest, note, preflight, stages, util
+from . import (
+    bigtable,
+    config,
+    contract,
+    costs,
+    kube,
+    manifest,
+    note,
+    preflight,
+    stages,
+    util,
+)
+from .crowd import Crowd
 from .db import cost, state
 
 HELM_CHART = "helm"
@@ -218,8 +231,9 @@ def require_config_unchanged(cfg) -> None:
     )
 
 
-def submit(cfg, layer, force=False) -> None:
-    """Create one layer's Indexed Job (completions from cg.meta) and ramp parallelism."""
+def submit(cfg, layer, force=False, crowd=None) -> None:
+    """Create one layer's Indexed Job (completions from cg.meta) and ramp parallelism, or
+    leave that to `crowd`, which the caller asks as long as the layer runs."""
     note(f"submit L{layer} ({cfg.workload})")
     require_config_unchanged(cfg)
     if (
@@ -237,8 +251,8 @@ def submit(cfg, layer, force=False) -> None:
     n = util.read_n(cfg, layer)
     batch = manifest.batch_for(cfg.job, layer)
     completions = util.ceil_div(n, batch)
-    pmax = manifest.max_parallelism(cfg.job.ramp.max, completions)
-    parallelism = min(cfg.job.ramp.start, pmax)
+    pmax = _most_workers(cfg, completions, stays=crowd)
+    parallelism = crowd.begin(pmax) if crowd else min(cfg.job.ramp.start, pmax)
     run = state.get_run(cfg)  # tag this Job's cost rows with the active deploy run
     spec = manifest.job_spec(
         cfg, layer, n, completions, parallelism, run_id=run.run_id if run else ""
@@ -258,6 +272,9 @@ def submit(cfg, layer, force=False) -> None:
         f"workers {parallelism}->{pmax} | {vcpu:g} cpu, {gib:g}Gi per pod{spot_note}"
     )
     kube.recreate_job(cfg.namespace, spec)
+    if crowd:
+        cost.sample(cfg)
+        return
     full = "at full parallelism; watch with `pipeline status`"
     p = parallelism
     while p < pmax:
@@ -272,6 +289,14 @@ def submit(cfg, layer, force=False) -> None:
         note(full)
 
 
+def _most_workers(cfg, completions: int, stays) -> int:
+    """How many workers a layer can have. Where `ramp.max` leaves it open: as many as are
+    of use anywhere, if someone `stays` with it to see how many its table feeds, and else
+    as many as Bigtable's nodes can feed."""
+    most = cfg.job.ramp.max or (bigtable.MOST if stays else bigtable.feeds(cfg))
+    return manifest.max_parallelism(most, completions)
+
+
 def scale(cfg, layer, parallelism) -> None:
     """Resize the running layer's workers: set its Indexed Job parallelism."""
     name = manifest.job_name(cfg, layer)
@@ -279,6 +304,22 @@ def scale(cfg, layer, parallelism) -> None:
         raise SystemExit(f"no job '{name}' in ns '{cfg.namespace}'")
     kube.set_parallelism(cfg.namespace, name, parallelism)
     note(f"{name}: parallelism -> {parallelism}")
+
+
+def _resize(cfg, layer, job, ready: int, crowd) -> None:
+    """Give a running layer the number of workers `crowd` says, by what they use now. One
+    set by hand, as by `pipeline scale`, stays as long as the layer runs."""
+    number = job.spec.parallelism
+    if number != crowd.number:
+        return
+    left = job.spec.completions - (job.status.succeeded or 0) - (job.status.active or 0)
+    cpu, _ = manifest.job_requests(job)
+    metrics = kube.pod_metrics(cfg.namespace, job.metadata.name)
+    records = util.usage_records(metrics, job.spec.template.spec.containers[0].name)
+    wanted = crowd.look(ready, {r["pod"]: r["cpu"] / cpu for r in records}, left)
+    if wanted != number:
+        kube.set_parallelism(cfg.namespace, job.metadata.name, wanted)
+        note(f"L{layer} ({cfg.workload}) workers {number} -> {wanted}")
 
 
 def _requests_differ(pod, container: str, desired: dict) -> bool:
@@ -293,8 +334,10 @@ def _requests_differ(pod, container: str, desired: dict) -> bool:
 
 def reconcile(cfg) -> None:
     """Apply pipeline.yml edits to running layers: resources (in-place pod resize) and
-    ramp.max (parallelism). Strict — any other immutable field that drifts from a running
-    Job skips that layer untouched; revert the yml or resubmit to change it."""
+    ramp.max (parallelism; the driver of a run that adapts sees to the number below it).
+    Strict — any other immutable field that drifts from a running Job skips that layer
+    untouched; revert the yml or resubmit to change it."""
+    adapts = cfg.job.ramp.adapt and _driven(state.get_run(cfg))
     for job in kube.list_jobs(cfg.namespace):
         if util.job_state(job) == "complete" or _is_sample(job) or job.spec.suspend:
             continue
@@ -314,7 +357,13 @@ def reconcile(cfg) -> None:
             note(f"L{layer}: {exc}; skipping")
             continue
         name = job.metadata.name
-        pmax = manifest.max_parallelism(cfg.job.ramp.max, job.spec.completions)
+        pmax = _most_workers(cfg, job.spec.completions, stays=adapts)
+        if adapts and pmax > job.spec.parallelism:
+            note(
+                f"L{layer}: the run sees to its workers, {job.spec.parallelism} now; "
+                f"`pipeline scale {layer} <n>` sets another number"
+            )
+            pmax = job.spec.parallelism
         if job.spec.parallelism != pmax:
             kube.set_parallelism(cfg.namespace, name, pmax)
             note(f"{name}: parallelism -> {pmax}")
@@ -332,7 +381,8 @@ def reconcile(cfg) -> None:
 
 
 def sample(cfg, layer, count) -> None:
-    """Run `count` scattered chunks of the layer (one per pod) to size CPU/memory."""
+    """Run `count` workers on scattered chunks of the layer, to size CPU/memory: each on
+    one chunk, or on a batch where it builds several at once and finds out how many."""
     existing = _read_job(cfg, layer)
     if existing:
         check_graph_owner(cfg, existing)
@@ -340,12 +390,16 @@ def sample(cfg, layer, count) -> None:
             raise SystemExit(
                 f"layer {layer} already has a real job; `pipeline delete {layer}` first"
             )
-    spec = manifest.job_spec(
-        cfg, layer, count, count, min(count, cfg.job.ramp.max), batch_size=1
-    )
+    _, at_most = manifest.chunks_at_once(cfg.job, layer)
+    each = manifest.batch_for(cfg.job, layer) if at_most > 1 else 1
+    workers = min(count, cfg.job.ramp.max or count)
+    spec = manifest.job_spec(cfg, layer, count * each, count, workers, batch_size=each)
     spec.metadata.annotations["sample"] = "true"  # must never satisfy the layer gate
     name = spec.metadata.name
-    note(f"{name}: launching {count} sample chunks; size with `pipeline top {layer}`")
+    note(
+        f"{name}: launching {count} sample workers, chunks of each: {each}; "
+        f"size with `pipeline top {layer}`"
+    )
     kube.recreate_job(cfg.namespace, spec)
 
 
@@ -456,10 +510,13 @@ def _watch_oom(cfg, stop) -> None:
                     continue
                 if job.metadata.uid not in warned:
                     warned.add(job.metadata.uid)
-                    layer = (job.metadata.labels or {}).get("layer", "?")
+                    layer = int(job.metadata.labels["layer"])
+                    at_most = contract.STANDARD.worker_env.chunks_at_most
+                    alone = manifest.job_env(job).get(at_most, "1") == "1"
+                    key = "processes_per_vcpu" if alone else "chunks_per_vcpu"
                     note(
-                        f"layer {layer}: OOM — lower job.processes_per_vcpu or raise "
-                        f"job.resources.memory, then re-submit"
+                        f"layer {layer}: OOM — set job.{key} lower or "
+                        f"job.resources.memory higher, then re-submit"
                     )
 
 
@@ -551,6 +608,11 @@ def pause(cfg) -> None:
     note("paused: jobs suspended, running pods cleared; `pipeline resume` to continue")
 
 
+def _driven(run) -> bool:
+    """Whether the driver of a run is at work, as far as this machine can tell."""
+    return bool(run) and run.status == state.RUNNING and util.pid_alive(run.pid)
+
+
 def resume(cfg) -> None:
     """Unsuspend a paused (or stalled) run and continue driving where it paused — the same
     'make progress' action as deploy; drive clears the suspend and converges from any state."""
@@ -559,7 +621,7 @@ def resume(cfg) -> None:
         raise SystemExit("no run to resume; `pipeline deploy` first")
     if run.status == state.DONE:
         raise SystemExit("run already complete; nothing to resume")
-    if run.status == state.RUNNING and util.pid_alive(run.pid):
+    if _driven(run):
         raise SystemExit(
             f"a driver (pid {run.pid}) is already running; `pipeline pause` first"
         )
@@ -629,8 +691,13 @@ def run_workload(cfg_w) -> None:
         )  # every layer's requests + clamps up front, not at L7
         layers = checked_layer_range(cfg_w, top)
         skip_note(cfg_w)  # loud: this trusts every layer below it
+        run = run_layer
+        ramp = cfg_w.job.ramp
+        if ramp.adapt:  # one for all layers: each begins by what the last had
+            crowd = Crowd(ramp, ONESHOT_POLL_SEC, ramp.max or bigtable.feeds(cfg_w))
+            run = functools.partial(run, crowd=crowd)
         for layer in layers:
-            run_layer(cfg_w, layer)
+            run(cfg_w, layer)
     except (KeyboardInterrupt, Paused, Undeployed):
         raise  # don't fail the stage: a re-run resumes a pause; undeploy already cleared state
     except BaseException:
@@ -710,8 +777,10 @@ def confirm_run(cfg, run_set, parallel, yes) -> None:
         click.confirm("proceed?", abort=True)
 
 
-def run_layer(cfg, layer) -> None:
-    """Submit (or attach to) one layer and poll it to completion; stop on dead tasks."""
+def run_layer(cfg, layer, crowd=None) -> None:
+    """Submit (or attach to) one layer and poll it to completion; stop on dead tasks. With
+    `crowd` its number of workers follows what they use."""
+    start = functools.partial(submit, crowd=crowd) if crowd else submit
     job = _read_job(cfg, layer)
     if job:
         check_graph_owner(cfg, job)
@@ -731,7 +800,7 @@ def run_layer(cfg, layer) -> None:
             # resubmit however much has completed. Refusing made `resume` useless for the
             # case it exists for: fixing a bad image.
             note(f"L{layer} ({cfg.workload}) differs from {cfg.source}: {_fields(stale)}")
-            submit(cfg, layer)
+            start(cfg, layer)
         elif drift:
             # scheduling-only: reaches pods on the next resubmit anyway, and discarding
             # progress to apply it would rebuild every finished chunk outside ingest
@@ -741,8 +810,11 @@ def run_layer(cfg, layer) -> None:
             )
         else:
             note(f"L{layer} ({cfg.workload}) already running; attaching")
+        if crowd and not stale:
+            pmax = _most_workers(cfg, job.spec.completions, stays=crowd)
+            crowd.begin(pmax, running=job.spec.parallelism)
     else:  # absent, failed, or a leftover sample run -> (re)submit replaces it
-        submit(cfg, layer)
+        start(cfg, layer)
     while True:
         if state.get_run(cfg) is None:  # undeploy/purge cleared the run out from under us
             raise Undeployed(f"L{layer} ({cfg.workload}) run undeployed; stopping")
@@ -768,4 +840,6 @@ def run_layer(cfg, layer) -> None:
             cost.sample(cfg, final=True)  # true finish times over the interim freezes
             note(f"L{layer} ({cfg.workload}) complete")
             return
+        if crowd:
+            _resize(cfg, layer, job, p["ready"], crowd)
         time.sleep(ONESHOT_POLL_SEC)

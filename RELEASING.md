@@ -11,7 +11,8 @@ publishing (no API token). CI computes the next version from the latest `vX.Y.Z`
    gh workflow run ci.yml -f part=patch   # or minor / major; add -f dry-run=true to preview
    ```
 3. CI (`ci.yml`) runs the tests, `version` computes the next tag, and `publish` tags, pushes,
-   builds and uploads to PyPI. The published version equals the tag without the `v`.
+   builds and uploads to PyPI. The published version equals the tag without the `v`. The
+   run is listed as `publish (patch)`, the others by their commit or pull request.
 
 ## Versioning discipline (it's a public dependency)
 PyChunkedGraph and PCGL2Cache pin `cave-pipeline[distribution]`, so `cave_pipeline.distribution`

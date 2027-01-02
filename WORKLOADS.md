@@ -39,15 +39,15 @@ pipeline submit 3     # joins them into larger ones, and so on up to max_layer
 - Joining takes about 8 times more memory with each layer: one chunk of layer 7 can need 30 to 50 GB. Let `max_layer` be 6 or 7, and give the upper layers plenty of `job.resources.memory`, or a larger `compute_class`.
 
 ### L2cache
-> **Pending:** the program of PCGL2Cache that fills it does not exist yet; its command is commented out in the example settings.
-
 It keeps numbers for each of a graph's smallest parts. A neuron's volume is then a sum over its parts, and after an edit only the parts of the edited chunk are worked out again.
 
 ```shell
+pipeline setup        # once: the cache's own table, and how the graph is laid out
 pipeline submit 2     # its one layer
 ```
 
-- Set `workload: l2cache`, and `commands.l2cache` to PCGL2Cache's program.
+- Set `workload: l2cache`, and add an [`l2cache_config`](config/README.md#l2cache_config-optional) to the dataset.
+- The graph has to be served already. `setup` asks its server how the graph is laid out, with the token in `cave-secret.json`, and hands that to every worker, so that thousands of them do not ask at once. Run it again when that has changed.
 - It writes a Bigtable table of its own, and may be run again at any time. The service that answers questions from that table is a separate one.
 
 ### Migration

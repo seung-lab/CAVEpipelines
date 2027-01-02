@@ -1,4 +1,8 @@
 name: ci
+# a push or a pull request is listed by its own title, which an empty name leaves it
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' &&
+  format('publish ({0}{1})', inputs.part, inputs.dry-run && ', dry run' || '') || '' }}
 
 on:
   push:
